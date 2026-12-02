@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import typing
 
 import numpy as np
@@ -132,16 +133,28 @@ class MaskGITDecoder:
         remask_window: typing.Tuple[float, float] = (0.25, 0.75),
         seed: int | None = None,
     ):
-        if total_steps <= 0:
-            raise ValueError(f"total_steps must be > 0, got {total_steps}")
-        if temperature < 0.0:
-            raise ValueError(f"temperature must be >= 0, got {temperature}")
-        if not (0.0 <= remask_prob <= 1.0):
+        if (
+            isinstance(total_steps, bool)
+            or not isinstance(total_steps, (int, np.integer))
+            or total_steps <= 0
+        ):
+            raise ValueError(
+                f"total_steps must be a positive integer, got {total_steps}"
+            )
+        if not (math.isfinite(temperature) and temperature >= 0.0):
+            raise ValueError(
+                f"temperature must be finite and >= 0, got {temperature}"
+            )
+        if not (math.isfinite(remask_prob) and 0.0 <= remask_prob <= 1.0):
             raise ValueError(
                 f"remask_prob must be in [0, 1], got {remask_prob}"
             )
         start, end = remask_window
-        if not (0.0 <= start <= end <= 1.0):
+        if not (
+            math.isfinite(start)
+            and math.isfinite(end)
+            and 0.0 <= start <= end <= 1.0
+        ):
             raise ValueError(
                 f"remask_window must satisfy 0 <= start <= end <= 1, got "
                 f"{remask_window}"
@@ -238,9 +251,13 @@ class MaskGITDecoder:
             >>> decoder(tokens, sampled, probs, step=0, num_unknown=5).tolist()
             [[42, 12, 3, 14, 3, 3]]
         """
-        if not (0 <= step < self.total_steps):
+        if (
+            isinstance(step, bool)
+            or not isinstance(step, (int, np.integer))
+            or not (0 <= step < self.total_steps)
+        ):
             raise ValueError(
-                f"step must be in [0, {self.total_steps}), got {step}"
+                f"step must be an integer in [0, {self.total_steps}), got {step}"
             )
         if self.remask_prob > 0.0 and generated is None:
             raise ValueError(
@@ -248,26 +265,55 @@ class MaskGITDecoder:
                 "were unknown before step 0"
             )
         input_is_np = isinstance(sequences, np.ndarray)
+        device = None if input_is_np else backend.device_of(sequences)
         arr = backend.to_numpy(sequences)
+        if arr.ndim != 2:
+            raise ValueError(
+                f"sequences must be 2-D (B, L), got shape {arr.shape}"
+            )
+        sampled_arr = backend.to_numpy(sampled)
+        if sampled_arr.shape != arr.shape:
+            raise ValueError(
+                f"sampled shape {sampled_arr.shape} does not match sequences "
+                f"shape {arr.shape}"
+            )
+        probs_arr = backend.to_numpy(probs).astype(np.float64)
+        if probs_arr.shape != arr.shape:
+            raise ValueError(
+                f"probs shape {probs_arr.shape} does not match sequences "
+                f"shape {arr.shape}"
+            )
+        num_unknown_arr = np.asarray(
+            backend.to_numpy(num_unknown), dtype=np.float64
+        )
+        if num_unknown_arr.ndim not in (0, 1) or (
+            num_unknown_arr.ndim == 1
+            and num_unknown_arr.shape != (arr.shape[0],)
+        ):
+            raise ValueError(
+                f"num_unknown must be a scalar or have shape ({arr.shape[0]},), "
+                f"got shape {num_unknown_arr.shape}"
+            )
         unknown = arr == self.mask_token_id
-        out = np.where(unknown, backend.to_numpy(sampled), arr)
+        out = np.where(unknown, sampled_arr, arr)
 
         if step < self.total_steps - 1:
             progress = (step + 1) / self.total_steps
-            ratio = self.schedule.rate(1.0 - progress, 1.0)
-            mask_len = np.floor(
-                np.asarray(num_unknown, dtype=np.float64) * ratio
-            )
-            # Re-mask at least one position for the next step, but keep at
-            # least one of this step's samples.
+            ratio = float(self.schedule(1.0 - progress, 1.0))
+            mask_len = np.floor(num_unknown_arr * ratio)
+            # When at least 2 positions are unknown, re-mask at least 1 for
+            # the next step while keeping at least 1 of this step's samples;
+            # when <= 1 remain, commit it (mask_len = 0).
+            remaining = unknown.sum(axis=1)
             mask_len = np.maximum(
-                1, np.minimum(unknown.sum(axis=1) - 1, mask_len)
+                0, np.minimum(remaining - 1, np.maximum(1, mask_len))
             )
 
-            with np.errstate(divide="ignore"):
-                confidence = np.log(backend.to_numpy(probs).astype(np.float64))
+            with np.errstate(divide="ignore", invalid="ignore"):
+                confidence = np.log(probs_arr)
             noise = self.temperature * (1.0 - progress)
             confidence = confidence + noise * self.rng.gumbel(size=arr.shape)
+            confidence = np.where(np.isnan(confidence), -np.inf, confidence)
             confidence = np.where(unknown, confidence, np.inf)
             out[_lowest(confidence, mask_len) & unknown] = self.mask_token_id
 
@@ -275,15 +321,27 @@ class MaskGITDecoder:
             if self.remask_prob > 0.0 and start <= progress <= end:
                 # Only tokens committed on earlier steps; this step's samples
                 # were just chosen by confidence above.
-                committed = backend.to_numpy(generated).astype(bool) & ~unknown
+                gen_arr = backend.to_numpy(generated).astype(bool)
+                if gen_arr.shape != arr.shape:
+                    raise ValueError(
+                        f"generated shape {gen_arr.shape} does not match "
+                        f"sequences shape {arr.shape}"
+                    )
+                committed = gen_arr & ~unknown
                 if current_probs is None:
                     scores = self.rng.random(arr.shape)
                 else:
                     scores = backend.to_numpy(current_probs).astype(np.float64)
+                    if scores.shape != arr.shape:
+                        raise ValueError(
+                            f"current_probs shape {scores.shape} does not "
+                            f"match sequences shape {arr.shape}"
+                        )
+                    scores = np.where(np.isnan(scores), -np.inf, scores)
                 counts = self.rng.binomial(
                     committed.sum(axis=1), self.remask_prob
                 )
                 scores = np.where(committed, scores, np.inf)
-                out[_lowest(scores, counts)] = self.mask_token_id
+                out[_lowest(scores, counts) & committed] = self.mask_token_id
 
-        return out if input_is_np else backend.to_tensor(out)
+        return out if input_is_np else backend.to_tensor(out, device=device)

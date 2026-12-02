@@ -47,6 +47,13 @@ namespace {
 // a bin with negative remaining capacity. `index` names the offending position
 // when the caller has one (the histogram packers only have the length).
 // std::invalid_argument surfaces in Python as ValueError.
+void require_positive_capacity(std::int64_t max_length) {
+    if (max_length < 1) {
+        throw std::invalid_argument(
+            "max_length must be >= 1, got " + std::to_string(max_length));
+    }
+}
+
 void require_packable(
     std::int64_t length,
     std::int64_t max_length,
@@ -118,7 +125,7 @@ std::vector<std::size_t> order_by_size(
     std::vector<std::size_t> order(n);
     std::iota(order.begin(), order.end(), 0);
 
-    std::vector<int64_t> buckets(n);
+    std::vector<std::int64_t> buckets(n);
     for (std::size_t i = 0; i < n; ++i) {
         buckets[i] = lengths[i] / tolerance;
     }
@@ -150,7 +157,7 @@ std::vector<std::size_t> order_by_size(
         // the smaller original index first (stable, like np.argsort).
         std::stable_sort(order.begin(), order.end(),
                         [&](std::size_t a, std::size_t b) {
-                            return (lengths[a] / tolerance) > (lengths[b] / tolerance);
+                            return buckets[a] > buckets[b];
                         });
     }
     return order;
@@ -168,6 +175,7 @@ std::vector<std::vector<std::int64_t>> pack_first_fit(
     std::int64_t tolerance,
     std::optional<std::uint64_t> seed) {
 
+    require_positive_capacity(max_length);
     require_all_packable(lengths, max_length);
     const std::vector<std::size_t> order = order_by_size(lengths, tolerance, seed);
 
@@ -204,6 +212,7 @@ std::vector<std::vector<std::int64_t>> pack_worst_fit(
     std::int64_t tolerance,
     std::optional<std::uint64_t> seed) {
 
+    require_positive_capacity(max_length);
     require_all_packable(lengths, max_length);
     const std::vector<std::size_t> order = order_by_size(lengths, tolerance, seed);
     std::vector<std::vector<std::int64_t>> bins;
@@ -245,9 +254,17 @@ std::vector<std::vector<std::int64_t>> pack_worst_fit(
     // between libstdc++, libc++ and MSVC. The copy is O(k log k) over the k
     // distinct lengths, negligible next to the O(n) pass.
     std::tuple<std::map<std::int64_t, std::int64_t>, std::map<std::int64_t, std::vector<std::int64_t>>> group_by_size(
-        std::vector<std::int64_t>& lengths, std::optional<std::int64_t> max_length = std::nullopt) {
+        std::vector<std::int64_t> lengths, std::optional<std::int64_t> max_length = std::nullopt) {
             if (max_length.has_value()) {
-                for (std::size_t i = 0; i < lengths.size(); ++i) {
+                require_positive_capacity(max_length.value());
+            }
+            for (std::size_t i = 0; i < lengths.size(); ++i) {
+                if (lengths[i] < 1) {
+                    throw std::invalid_argument(
+                        "Length " + std::to_string(lengths[i]) + " at index " +
+                        std::to_string(i) + " must be at least 1");
+                }
+                if (max_length.has_value()) {
                     lengths[i] = std::min(lengths[i], max_length.value());
                 }
             }
@@ -289,6 +306,9 @@ std::vector<std::vector<std::int64_t>> pack_worst_fit(
             // hashable tuple. nb::steal adopts the new reference it returns.
             nb::object as_list = nb::cast(bin);
             nb::tuple key = nb::steal<nb::tuple>(PySequence_Tuple(as_list.ptr()));
+            if (!key.is_valid()) {
+                throw nb::python_error();
+            }
             result[key] = count;
         }
         return result;
@@ -299,8 +319,14 @@ std::vector<std::vector<std::int64_t>> pack_worst_fit(
         const std::unordered_map<std::int64_t, std::int64_t>& counts,
         std::int64_t max_length) {
 
+            require_positive_capacity(max_length);
             for (const auto& [length, count] : counts) {
                 require_packable(length, max_length);
+                if (count < 0) {
+                    throw std::invalid_argument(
+                        "Count for length " + std::to_string(length) +
+                        " must be >= 0, got " + std::to_string(count));
+                }
             }
 
             std::vector<std::pair<std::int64_t, std::size_t>> heap;
@@ -349,9 +375,10 @@ std::vector<std::vector<std::int64_t>> pack_worst_fit(
     // deliberate ways, matching the original seqpack batched packer.
     //   (1) It max-fills one bin before moving on, rather than spreading
     //       equal-length items across bins one at a time. Bin count matches
-    //       pack_histogram on realistic length distributions and differs by at
-    //       most one bin on adversarial inputs; the templates tend to group more
-    //       identical lengths into the same bin.
+    //       pack_histogram closely on typical length distributions, though
+    //       adversarial inputs (where spreading leaves room for a later length
+    //       and max-filling fragments it) can produce a larger gap; the
+    //       templates tend to group more identical lengths into the same bin.
     //   (2) Like the other heap packers here, ties on remaining capacity break
     //       toward the LARGER bin_idx (std::push_heap) rather than the smaller
     //       one (Python heapq). Quality-equivalent, not assignment-identical.
@@ -359,8 +386,14 @@ std::vector<std::vector<std::int64_t>> pack_worst_fit(
         const std::unordered_map<std::int64_t, std::int64_t>& counts,
         std::int64_t max_length) {
 
+        require_positive_capacity(max_length);
         for (const auto& [length, count] : counts) {
             require_packable(length, max_length);
+            if (count < 0) {
+                throw std::invalid_argument(
+                    "Count for length " + std::to_string(length) +
+                    " must be >= 0, got " + std::to_string(count));
+            }
         }
 
         std::vector<std::pair<std::int64_t, std::size_t>> heap;  // max-heap on (remaining_capacity, bin_idx)
@@ -534,21 +567,22 @@ Example:
 
 Same inputs and output as pack_histogram, but fills a whole run of equal-length
 items per heap operation instead of one at a time, which is faster when many
-items fit per bin. The packing is quality-equivalent to pack_histogram (bin
-count matches on realistic inputs, differs by at most one bin on adversarial
-ones); its templates tend to group more identical lengths per bin.
+items fit per bin. Bin count matches pack_histogram closely on typical length
+distributions (adversarial inputs can produce a larger gap); its templates tend
+to group more identical lengths per bin.
 
 Args:
     counts (Mapping[int, int]): Length to how many sequences have it; each
-        length from 1 to ``max_length``.
-    max_length (int): Bin capacity in tokens.
+        length from 1 to ``max_length`` and each count ``>= 0``.
+    max_length (int): Bin capacity in tokens, ``>= 1``.
 
 Returns:
     dict[tuple[int, ...], int]: Bin layout (the lengths sharing a bin,
     longest first) to how many bins use it, in sorted key order.
 
 Raises:
-    ValueError: if any length is below 1 or exceeds ``max_length``.
+    ValueError: if ``max_length`` is below 1, any length is below 1 or exceeds
+        ``max_length``, or any count is negative.
 
 Example:
     >>> pack_histogram_batched({2: 10, 3: 4}, max_length=8)

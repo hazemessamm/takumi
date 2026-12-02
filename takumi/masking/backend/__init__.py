@@ -3,15 +3,18 @@
 ``TAKUMI_MASKING_BACKEND`` (``"torch"``, the default, or ``"jax"``) picks the
 module bound to ``backend``. Both modules expose the same interface:
 
-- ``to_tensor(x)`` / ``to_numpy(x)`` — convert between NumPy and the
-  framework's array type.
+- ``to_tensor(x, *, device=None)`` / ``to_numpy(x)`` — convert between NumPy
+  and the framework's array type.
+- ``device_of(x)`` — the device a framework array lives on, or ``None``.
+- ``cast(x, dtype)`` — cast a framework array or NumPy array to ``dtype``.
 - ``framework()`` — the backend's name, ``"torch"`` or ``"jax"``.
 - ``sample(logits, mask_token_id, temperature, rng)`` — on-device sampling
   of one token per position, for `MaskGITDecoder`.
 - ``token_probs(logits, tokens)`` — on-device probability of the tokens
   already in a sequence, for `MaskGITDecoder`'s confidence remasking.
-- ``loss_sums(token_loss, labels, weights, attention_mask)`` — the weighted
-  loss and token count `elbo_loss` divides, on the loss's device.
+- ``loss_sums(token_loss, labels, weights, attention_mask, special_tokens_mask)``
+  — the weighted loss and eligible-token count `elbo_loss` divides, on the
+  loss's device.
 - ``ArrayLike`` — the framework's array type.
 
 Example:

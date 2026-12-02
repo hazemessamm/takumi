@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import List
 
 from takumi.masking.scheduler.common import validate_lengths
@@ -45,19 +46,23 @@ class EMAScheduler(Scheduler):
         multiplier: float = 1.0,
     ):
         validate_lengths(initial_weights, final_weights)
+        if len(initial_weights) == 0:
+            raise ValueError("weight lists must be non-empty")
         ensure_non_negative(initial_weights, name="initial_weights")
         ensure_non_negative(final_weights, name="final_weights")
-        if not (0.0 < beta < 1.0):
+        if not (math.isfinite(beta) and 0.0 < beta < 1.0):
             raise ValueError("Beta must be between 0 and 1.")
-        if multiplier <= 0:
-            raise ValueError(f"multiplier must be > 0, got {multiplier}")
+        if not (math.isfinite(multiplier) and multiplier > 0):
+            raise ValueError(
+                f"multiplier must be finite and > 0, got {multiplier}"
+            )
 
-        super().__init__(initial_value=0, final_value=2**31 - 1)
+        super().__init__(initial_value=0, final_value=2**63 - 1)
 
-        self.initial_weights = initial_weights
-        self.final_weights = final_weights
-        self.beta = beta
-        self.multiplier = multiplier
+        self.initial_weights = [float(w) for w in initial_weights]
+        self.final_weights = [float(w) for w in final_weights]
+        self.beta = float(beta)
+        self.multiplier = float(multiplier)
 
     def sample(self) -> List[float]:
         """Get the interpolated weights for the current step.

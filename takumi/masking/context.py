@@ -22,7 +22,7 @@ class CallContext:
     Attributes:
         rng (np.random.Generator): The call's shared random generator.
         timestep (float | np.ndarray of float, shape (B,) | None): Noise
-            level for `ScheduleRate`.
+            level in ``[0, 1]`` for `ScheduleRate`.
         index (int | None): Candidate index for `SampledRate`.
         batch_size (int): Number of rows ``B`` in the batch.
 

@@ -38,12 +38,14 @@ from takumi.masking.backend import backend
 from takumi.masking.context import CallContext
 from takumi.masking.corruptor import Corruptor
 from takumi.masking.corruptor import MaskingResult
+from takumi.masking.multi_corruptor import MultiCorruptor
 from takumi.masking.rates import RatePolicy
 from takumi.masking.rates import RateDraw
 from takumi.masking.rates import FixedRate
 from takumi.masking.rates import BetaRate
 from takumi.masking.rates import SampledRate
 from takumi.masking.rates import ScheduleRate
+from takumi.masking.rates import TimestepRatePolicy
 from takumi.masking.rates import UniformTimestepRate
 from takumi.masking.selectors import Selector
 from takumi.masking.selectors import Bernoulli
@@ -60,6 +62,7 @@ from takumi.masking.schedules import MaskSchedule
 from takumi.masking.schedules import LinearSchedule
 from takumi.masking.schedules import CosineSchedule
 from takumi.masking.schedules import SqrtSchedule
+from takumi.masking.schedules import CallableSchedule
 
 # Named preset compositions
 from takumi.masking.presets import FixedMasker
@@ -90,6 +93,7 @@ from takumi.masking import rates
 from takumi.masking import schemes
 from takumi.masking import presets
 from takumi.masking import corruptor
+from takumi.masking import multi_corruptor
 from takumi.masking import decoding
 from takumi.masking import loss
 from takumi.masking import sampler
@@ -104,12 +108,14 @@ __all__ = [
     "CallContext",
     "Corruptor",
     "MaskingResult",
+    "MultiCorruptor",
     "RatePolicy",
     "RateDraw",
     "FixedRate",
     "BetaRate",
     "SampledRate",
     "ScheduleRate",
+    "TimestepRatePolicy",
     "UniformTimestepRate",
     "Selector",
     "Bernoulli",
@@ -126,6 +132,7 @@ __all__ = [
     "LinearSchedule",
     "CosineSchedule",
     "SqrtSchedule",
+    "CallableSchedule",
     "FixedMasker",
     "BetaMasker",
     "CategoricalMasker",

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import typing
 
 import numpy as np
@@ -82,6 +83,7 @@ def focus_from_reference(
         [[False, False, False, True], [False, True, False, True]]
     """
     seq_is_np = isinstance(sequences, np.ndarray)
+    device = None if seq_is_np else backend.device_of(sequences)
     seq = backend.to_numpy(sequences)
     ref = backend.to_numpy(reference)
 
@@ -105,8 +107,8 @@ def focus_from_reference(
             f"{ref.shape}"
         )
 
-    result = seq != ref
-    return result if seq_is_np else backend.to_tensor(result)
+    result = (seq != ref).reshape(seq.shape)
+    return result if seq_is_np else backend.to_tensor(result, device=device)
 
 
 def _weighted_choice_without_replacement(
@@ -197,10 +199,15 @@ class Selector:
     array with one rate per row. ``focus`` is an optional ``(B, L)`` bool
     mask a selector may bias toward; None means no focusing.
 
+    Subclasses implement `select`. Calling the selector runs ``select`` and
+    checks that it returned a bool array of ``eligible``'s shape, so
+    subclasses leave ``__call__`` alone: an int 0/1 mask would otherwise
+    index whole rows instead of positions downstream, with no error.
+
     Example:
         >>> import numpy as np
         >>> class FirstEligible(Selector):
-        ...     def __call__(self, rng, rate, eligible, focus):
+        ...     def select(self, rng, rate, eligible, focus):
         ...         return eligible & (eligible.cumsum(axis=1) == 1)
         >>> eligible = np.array([[False, True, True]])
         >>> FirstEligible()(np.random.default_rng(0), 0.5, eligible, None).tolist()
@@ -214,7 +221,53 @@ class Selector:
         eligible: np.ndarray,
         focus: typing.Optional[np.ndarray],
     ) -> np.ndarray:
-        """Select positions to corrupt.
+        """Run `select` and check its result; `Corruptor` calls this.
+
+        Args:
+            rng (np.random.Generator): The call's shared random generator.
+            rate (float | np.ndarray of float, shape (B,)): Fraction of
+                eligible positions to select, shared or per row.
+            eligible (np.ndarray of bool, shape (B, L)): Positions that may
+                be selected (False at special tokens).
+            focus (np.ndarray of bool, shape (B, L) | None): Positions to
+                bias toward, if the selector supports it.
+
+        Returns:
+            np.ndarray of bool, shape (B, L): Selected positions, a subset of
+            ``eligible``.
+
+        Raises:
+            TypeError: If `select` does not return a NumPy bool array.
+            ValueError: If it returns a different shape than ``eligible``.
+
+        Example:
+            >>> import numpy as np
+            >>> eligible = np.array([[True, False, True]])
+            >>> Bernoulli()(np.random.default_rng(0), 1.0, eligible, None).tolist()
+            [[True, False, True]]
+        """
+        selected = self.select(rng, rate, eligible, focus)
+        name = type(self).__name__
+        if not (isinstance(selected, np.ndarray) and selected.dtype == np.bool_):
+            got = getattr(selected, "dtype", type(selected).__name__)
+            raise TypeError(
+                f"{name}.select must return a NumPy bool array, got {got}"
+            )
+        if selected.shape != eligible.shape:
+            raise ValueError(
+                f"{name}.select returned shape {selected.shape}, expected "
+                f"eligible's shape {eligible.shape}"
+            )
+        return selected
+
+    def select(
+        self,
+        rng: np.random.Generator,
+        rate: typing.Union[float, np.ndarray],
+        eligible: np.ndarray,
+        focus: typing.Optional[np.ndarray],
+    ) -> np.ndarray:
+        """Select positions to corrupt; subclasses implement this.
 
         Args:
             rng (np.random.Generator): The call's shared random generator.
@@ -232,7 +285,7 @@ class Selector:
         Example:
             >>> import numpy as np
             >>> eligible = np.array([[True, False, True]])
-            >>> Bernoulli()(np.random.default_rng(0), 1.0, eligible, None).tolist()
+            >>> Bernoulli().select(np.random.default_rng(0), 1.0, eligible, None).tolist()
             [[True, False, True]]
         """
         raise NotImplementedError
@@ -252,7 +305,7 @@ class Bernoulli(Selector):
         True
     """
 
-    def __call__(self, rng, rate, eligible, focus):
+    def select(self, rng, rate, eligible, focus):
         """Select each eligible position independently with prob ``rate``.
 
         Args:
@@ -292,7 +345,7 @@ class ExactCount(Selector):
         2
     """
 
-    def __call__(self, rng, rate, eligible, focus):
+    def select(self, rng, rate, eligible, focus):
         """Select ``ceil(rate * eligible count)`` positions in each row.
 
         Args:
@@ -366,12 +419,14 @@ class FocusBiased(Selector):
                 f"strategy must be one of {list(FOCUS_STRATEGIES)}, got "
                 f"{strategy!r}"
             )
-        if strength < 0.0:
-            raise ValueError(f"strength must be >= 0, got {strength}")
+        if not (math.isfinite(strength) and strength >= 0.0):
+            raise ValueError(
+                f"strength must be finite and >= 0, got {strength}"
+            )
         self.strategy = strategy
         self.strength = float(strength)
 
-    def __call__(self, rng, rate, eligible, focus):
+    def select(self, rng, rate, eligible, focus):
         """Select positions, biased toward ``focus`` per the strategy.
 
         Args:
@@ -416,10 +471,16 @@ class FocusBiased(Selector):
             count = int(row_eligible.sum())
             if count == 0:
                 continue
+            row_focus = focus[b] & row_eligible
+            if not row_focus.any():
+                # No eligible focus positions in this row: match focus=None
+                # (plain Bernoulli) instead of collapsing small rates to 0.
+                selected[b] = (rng.random(length) < rates[b]) & row_eligible
+                continue
             target = min(int(round(rates[b] * count)), count)
             if target == 0:
                 continue
-            weights = np.where(focus[b], self.strength, 1.0) * row_eligible
+            weights = np.where(row_focus, self.strength, 1.0) * row_eligible
             chosen = _weighted_choice_without_replacement(
                 rng, np.arange(length), weights, target
             )
@@ -475,17 +536,31 @@ class Spans(Selector):
         span_fraction_concentration: typing.Optional[float] = None,
         focus_strength: float = 2.0,
     ):
-        if not (0.0 < length_p <= 1.0):
+        if not (math.isfinite(length_p) and 0.0 < length_p <= 1.0):
             raise ValueError(f"length_p must be in (0, 1], got {length_p}")
-        if max_length < 1:
-            raise ValueError(f"max_length must be >= 1, got {max_length}")
-        if not (0.0 <= span_fraction <= 1.0):
+        if (
+            isinstance(max_length, bool)
+            or not isinstance(max_length, (int, np.integer))
+            or max_length < 1
+        ):
+            raise ValueError(
+                f"max_length must be an integer >= 1, got {max_length}"
+            )
+        if not (math.isfinite(span_fraction) and 0.0 <= span_fraction <= 1.0):
             raise ValueError(
                 f"span_fraction must be in [0, 1], got {span_fraction}"
             )
-        if focus_strength < 0.0:
+        if not (math.isfinite(focus_strength) and focus_strength >= 0.0):
             raise ValueError(
-                f"focus_strength must be >= 0, got {focus_strength}"
+                f"focus_strength must be finite and >= 0, got {focus_strength}"
+            )
+        if span_fraction_concentration is not None and not (
+            math.isfinite(span_fraction_concentration)
+            and span_fraction_concentration > 0.0
+        ):
+            raise ValueError(
+                f"span_fraction_concentration must be finite and > 0, got "
+                f"{span_fraction_concentration}"
             )
         self.length_p = float(length_p)
         self.max_length = int(max_length)
@@ -495,11 +570,6 @@ class Spans(Selector):
             self._alpha_fixed: typing.Optional[float] = float(span_fraction)
             self._alpha_a = self._alpha_b = None
         else:
-            if span_fraction_concentration <= 0.0:
-                raise ValueError(
-                    f"span_fraction_concentration must be > 0, got "
-                    f"{span_fraction_concentration}"
-                )
             self._alpha_fixed = None
             self._alpha_a = span_fraction * span_fraction_concentration
             self._alpha_b = (1.0 - span_fraction) * span_fraction_concentration
@@ -552,16 +622,17 @@ class Spans(Selector):
         """
         length = row_eligible.shape[0]
         row = np.zeros(length, dtype=bool)
-        if span_budget <= 0:
+        eligible_positions = np.flatnonzero(row_eligible)
+        if span_budget <= 0 or eligible_positions.size == 0:
             return row
         covered = 0
         attempts = 0
         max_attempts = max(3 * span_budget, 10)
         while covered < span_budget and attempts < max_attempts:
             attempts += 1
-            start = int(rng.integers(0, length))
-            if not row_eligible[start]:
-                continue
+            start = int(
+                eligible_positions[int(rng.integers(0, eligible_positions.size))]
+            )
             span = min(int(rng.geometric(self.length_p)), self.max_length)
             end = min(start + span, length)
             for i in range(start, end):
@@ -618,7 +689,7 @@ class Spans(Selector):
             )
         row[chosen] = True
 
-    def __call__(self, rng, rate, eligible, focus):
+    def select(self, rng, rate, eligible, focus):
         """Select spans plus scatter, about ``round(rate * eligible)`` per row.
 
         Args:

@@ -42,18 +42,22 @@ from takumi.masking import backend
 from takumi.masking import BetaRate
 from takumi.masking import Bernoulli
 from takumi.masking import CallContext
+from takumi.masking import CosineSchedule
 from takumi.masking import Corruptor
 from takumi.masking import DiffusionMasker
 from takumi.masking import ExactCount
 from takumi.masking import FocusBiased
+from takumi.masking import LinearSchedule
 from takumi.masking import LinearScheduler
 from takumi.masking import MaskGITDecoder
 from takumi.masking import MaskGITMasker
 from takumi.masking import Mixed
 from takumi.masking import MLMProbabilitySampler
+from takumi.masking import MultiCorruptor
 from takumi.masking import SampledRate
 from takumi.masking import Spans
 from takumi.masking import UniformTimestepRate
+from takumi.masking import elbo_loss
 
 VOCAB = list(range(10, 60))
 SPECIALS = [0]
@@ -62,6 +66,9 @@ MASK = 99
 Z = 5.0
 # Kolmogorov-Smirnov critical value at alpha = 1e-6: sqrt(ln(2 / alpha) / 2).
 KS = 2.69
+# Masking floor for the ELBO-weight tests: without one, continuous weights
+# grow like 1 / t near t = 0 and their variance is infinite.
+EPS = 1e-2
 
 
 def assert_proportion(hits, n, p):
@@ -138,15 +145,15 @@ def test_uniform_timestep_rate_follows_its_schedule(name, cdf):
 
 
 def test_diffusion_masker_masks_at_the_schedule_rate():
-    total, rows, length = 1000, 200, 500
-    steps = np.array([0, 100, 250, 500, 750, 1000])
+    rows, length = 200, 500
+    steps = np.array([0, 0.1, 0.25, 0.5, 0.75, 1.0])
     timesteps = np.repeat(steps, rows)
-    masker = DiffusionMasker(total, MASK, SPECIALS, time="discrete")
+    masker = DiffusionMasker(MASK, SPECIALS)
     tokens = np.full((timesteps.size, length), 25)
     masked = masker(tokens, seed=0, timestep=timesteps).masked
     for i, t in enumerate(steps):
         group = masked[i * rows:(i + 1) * rows]
-        p = math.cos((1.0 - t / total) * math.pi / 2.0)
+        p = math.cos((1.0 - t) * math.pi / 2.0)
         assert_proportion(int(group.sum()), group.size, p)
 
 
@@ -258,20 +265,21 @@ def test_mixed_split_and_uniform_substitutes():
 # MaskGIT training and decoding
 # --------------------------------------------------------------------------
 
-@pytest.mark.parametrize("schedule", ["linear", "cosine", "sqrt"])
-def test_weighted_mask_count_averages_to_the_sequence_length(schedule):
-    # With steps uniform on 1..T and independent masking, the ELBO weights
-    # give E[weight * masked count] = L: each token is charged once. This
-    # checks scale and wiring end to end; it can't check the weight's shape
-    # (a naive 1/p passes too), which the closed-form tests cover. Integer
-    # steps cap the weights at T, so the variance is finite here.
-    total, rows, length = 100, 20000, 64
-    steps = np.random.default_rng(1).integers(1, total + 1, rows)
-    masker = DiffusionMasker(total, MASK, SPECIALS, schedule=schedule,
-                             time="discrete")
-    result = masker(np.full((rows, length), 25), seed=0, timestep=steps)
+@pytest.mark.parametrize("make", [LinearSchedule, CosineSchedule], ids=["linear", "cosine"])
+def test_weighted_mask_count_averages_to_the_sequence_length(make):
+    # With t uniform on (0, 1] and independent masking, the ELBO weights give
+    # E[weight * masked count] = (1 - eps) * L: each token is charged once,
+    # less the t = 0 term the floor drops. This checks scale and wiring end
+    # to end; it can't check the weight's shape (a naive 1/p passes too),
+    # which the closed-form tests cover. sqrt is left out: its weight's
+    # variance diverges at t = 0 even with a floor, so the mean converges too
+    # slowly to test here (its count-once identity is checked in closed form).
+    rows, length = 20000, 64
+    t = 1.0 - np.random.default_rng(1).random(rows)
+    masker = DiffusionMasker(MASK, SPECIALS, schedule=make(eps=EPS))
+    result = masker(np.full((rows, length), 25), seed=0, timestep=t)
     samples = (result.weights.astype(np.float64) * result.masked).sum(axis=1)
-    assert_mean(samples, length, samples.var())
+    assert_mean(samples, (1 - EPS) * length, samples.var())
 
 
 def test_maskgit_masker_count_distribution():
@@ -279,9 +287,12 @@ def test_maskgit_masker_count_distribution():
     masked = MaskGITMasker(MASK, SPECIALS)(np.full((rows, n), 25), seed=0).masked
     counts = masked.sum(axis=1)
     assert counts.min() >= 1
-    # count = ceil(n * sin(t pi / 2)) with t ~ U(0, 1], so
-    # P(count <= k) = P(sin(t pi / 2) <= k / n) = 2 asin(k / n) / pi
-    cdf = 2.0 / np.pi * np.arcsin(np.arange(n + 1) / n)
+    # count = ceil(n * p) with p = eps + (1 - eps) sin(t pi / 2) (the default
+    # floor) and t ~ U(0, 1], so P(count <= k) = P(p <= k / n)
+    # = 2 asin((k / n - eps) / (1 - eps)) / pi, clipped to [0, 1]
+    eps = CosineSchedule().eps
+    u = np.clip((np.arange(n + 1) / n - eps) / (1 - eps), 0.0, 1.0)
+    cdf = 2.0 / np.pi * np.arcsin(u)
     for k in range(1, n + 1):
         assert_proportion(int((counts == k).sum()), rows, cdf[k] - cdf[k - 1])
 
@@ -364,3 +375,159 @@ def test_sampled_rate_pick_is_independent_of_selection():
         for i in range(n)
     )
     assert_proportion(hits, n, 0.5 * 0.15 + 0.5 * 0.5)
+
+
+# --------------------------------------------------------------------------
+# exact-count (MaskGIT), special_tokens_mask, and MultiCorruptor DAG ELBO
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "schedule",
+    ["linear", "cosine", "sqrt", lambda s, total: (s / total) ** 3],
+    ids=["linear", "cosine", "sqrt", "cubic"],
+)
+def test_maskgit_exact_count_elbo_weights_average_to_sequence_length(schedule):
+    rows, length = 20000, 32
+    tokens = np.full((rows, length), 25)
+    tokens[:, [0, -1]] = 0  # 30 eligible tokens per row
+    masker = MaskGITMasker(MASK, SPECIALS, schedule=schedule)
+    res = masker(tokens, seed=0)
+    samples = (res.weights.astype(np.float64) * res.masked).sum(axis=1)
+    assert_mean(samples, 30.0, samples.var())
+
+
+def test_elbo_loss_with_special_tokens_mask_is_unbiased():
+    rows = 20000
+    tokens = np.full((rows, 12), 25)
+    tokens[:, 0] = 1   # BOS
+    tokens[:, -1] = 2  # EOS
+    masker = DiffusionMasker(MASK, [0, 1, 2, MASK], schedule=LinearSchedule(eps=EPS))
+    t = 1.0 - np.random.default_rng(1).random(rows)
+    res = masker(tokens, seed=0, timestep=t)
+    specials = ~masker.eligible_mask(tokens)
+    ce = np.full(tokens.shape, 2.0, dtype=np.float32)
+    row_nelbo = (res.weights.astype(np.float64) * res.masked * 2.0).sum(axis=1) / 10.0
+    loss = float(backend.to_numpy(elbo_loss(
+        backend.to_tensor(ce),
+        backend.to_tensor(res.labels),
+        backend.to_tensor(res.weights),
+        backend.to_tensor(specials),
+    )))
+    se = math.sqrt(row_nelbo.var() / rows)
+    assert abs(loss - 2.0 * (1 - EPS)) <= Z * se  # the floor drops eps of it
+
+
+@pytest.mark.parametrize(
+    "deps, schedules",
+    [
+        (
+            ["dna->mrna->proteins"],
+            {"dna": LinearSchedule, "mrna": CosineSchedule, "proteins": LinearSchedule},
+        ),
+        (
+            ["a->b", "a->c"],
+            {"a": LinearSchedule, "b": CosineSchedule, "c": LinearSchedule},
+        ),
+        (
+            ["d->b", "d->c", "b->p", "c->p"],
+            {"d": LinearSchedule, "b": CosineSchedule, "c": LinearSchedule, "p": CosineSchedule},
+        ),
+    ],
+    ids=["chain", "branch", "diamond"],
+)
+def test_multicorruptor_dag_elbo_charges_every_token_once(deps, schedules):
+    # One shared t ~ U(0, 1]. A modality is masked at t = 0 when it or any
+    # modality it determines is, so its floor-dropped share is
+    # q(0) = 1 - (1 - eps)^k over its k descendants, itself included.
+    rows, length = 20000, 16
+    mods = {
+        name: DiffusionMasker(MASK, SPECIALS, schedule=make(eps=EPS))
+        for name, make in schedules.items()
+    }
+    mc = MultiCorruptor(mods, deps)
+    x = {name: np.full((rows, length), 25) for name in mods}
+    t = 1.0 - np.random.default_rng(1).random(rows)
+    out = mc(x, seed=0, timestep=t)
+    for name, res in out.items():
+        k = len(mc._descendants[name])
+        samples = (res.weights.astype(np.float64) * res.masked).sum(axis=1)
+        assert_mean(samples, (1 - EPS) ** k * length, samples.var())
+
+
+def test_multicorruptor_independent_timesteps_charge_every_revealed_token_once():
+    # Each modality draws its own t. Every protein is revealed once; a codon
+    # is revealed by its own clock where the protein is clean, or with its
+    # protein where its own mask is off, so codons expect
+    # L * (1 - eps) * (E[1 - p_p] + E[1 - p_c]), with E[1 - p] =
+    # (1 - eps) * (1 - E[rate]) and E[rate] = 1/2 (linear), 2/pi (cosine).
+    rows, length = 40000, 16
+    mods = {
+        "proteins": DiffusionMasker(MASK, SPECIALS, schedule=CosineSchedule(eps=EPS)),
+        "codons": DiffusionMasker(MASK, SPECIALS, schedule=LinearSchedule(eps=EPS)),
+    }
+    mc = MultiCorruptor(mods, "codons->proteins")
+    x = {name: np.full((rows, length), 25) for name in mods}
+    rng = np.random.default_rng(1)
+    t = {"proteins": 1.0 - rng.random(rows), "codons": 1.0 - rng.random(rows)}
+    out = mc(x, seed=0, timestep=t)
+
+    one_minus_p = {"proteins": (1 - EPS) * (1 - 2 / math.pi), "codons": (1 - EPS) * 0.5}
+    expected = {
+        "proteins": (1 - EPS) * length,
+        "codons": (1 - EPS) * length * (one_minus_p["proteins"] + one_minus_p["codons"]),
+    }
+    for name, res in out.items():
+        samples = (res.weights.astype(np.float64) * res.masked).sum(axis=1)
+        assert_mean(samples, expected[name], samples.var())
+
+
+def test_multicorruptor_continuous_uniform_dag_elbo_charges_every_token_once():
+    from takumi.masking import CosineSchedule, LinearSchedule, MaskOnly
+
+    rows, length = 20000, 16
+    # Use eps=1e-3 so continuous-time variance is finite; expected count is
+    # (1 - p_eff(0)) * length for each modality.
+    eps = 1e-3
+    mods = {
+        "proteins": Corruptor(
+            UniformTimestepRate(CosineSchedule(eps=eps)),
+            Bernoulli(),
+            MaskOnly(MASK),
+            SPECIALS,
+        ),
+        "codons": Corruptor(
+            UniformTimestepRate(LinearSchedule(eps=eps)),
+            Bernoulli(),
+            MaskOnly(MASK),
+            SPECIALS,
+        ),
+    }
+    mc = MultiCorruptor(mods, "codons->proteins")
+    x = {name: np.full((rows, length), 25) for name in mods}
+    out = mc(x, seed=0)
+
+    p_prot_0 = eps
+    p_codons_eff_0 = 1.0 - (1.0 - eps) ** 2
+    for name, p0 in (("proteins", p_prot_0), ("codons", p_codons_eff_0)):
+        samples = (out[name].weights.astype(np.float64) * out[name].masked).sum(axis=1)
+        assert_mean(samples, (1.0 - p0) * length, samples.var())
+
+
+def test_multicorruptor_codon_optimization_conditional_elbo_is_exact():
+    # Proteins clean (t_p = 0, no floor, so nothing masked); the codons'
+    # floor keeps their weights' variance finite and drops eps of the charge.
+    rows, length = 20000, 16
+    mods = {
+        "proteins": DiffusionMasker(MASK, SPECIALS, schedule=CosineSchedule()),
+        "codons": DiffusionMasker(MASK, SPECIALS, schedule=CosineSchedule(eps=EPS)),
+    }
+    mc = MultiCorruptor(mods, "codons->proteins")
+    x = {name: np.full((rows, length), 25) for name in mods}
+    t_c = 1.0 - np.random.default_rng(1).random(rows)
+    t_p = np.zeros(rows)
+    out = mc(x, seed=0, timestep={"codons": t_c, "proteins": t_p})
+    assert not out["proteins"].masked.any()
+    assert np.all(out["proteins"].weights == 0.0)
+    samples = (out["codons"].weights.astype(np.float64) * out["codons"].masked).sum(axis=1)
+    assert_mean(samples, (1 - EPS) * length, samples.var())
+

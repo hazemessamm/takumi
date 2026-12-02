@@ -38,6 +38,7 @@ from takumi.packing._core import pack_histogram
 from takumi.packing._core import pack_histogram_batched
 from takumi.packing._core import pack_worst_fit
 from takumi.packing.packing_report import PackingReport
+from takumi.packing.stream import _check_blueprint
 from takumi.packing.stream import stream_packed_bins
 
 
@@ -63,6 +64,12 @@ class PackingPlan:
             indices with that length.
         max_length (int): Bin capacity in tokens.
 
+    Raises:
+        ValueError: If any template count is negative, templates and index
+            pools disagree on how many sequences of each length exist, or a
+            dataset index appears more than once across the pools, so a bad
+            plan fails when built rather than when an epoch starts.
+
     Example:
         >>> plan = PackingPlan(
         ...     templates={(6, 4): 1, (5, 5): 1},
@@ -82,6 +89,8 @@ class PackingPlan:
         self.templates: Dict[BinLayout, int] = dict(templates)
         self.index_pools: Dict[int, Sequence[int]] = dict(index_pools)
         self.max_length = int(max_length)
+        # iter_bins checks again each epoch, in case either dict was edited.
+        _check_blueprint(self.templates, self.index_pools)
 
     def iter_bins(
         self,
@@ -168,7 +177,7 @@ def _histogram(lengths: Sequence[int], max_length: int) -> PackingPlan:
         >>> _histogram([7, 6, 5, 4, 3, 2], 10).templates
         {(5, 4): 1, (6, 3): 1, (7, 2): 1}
     """
-    counts, index_pools = group_by_size(lengths, max_length)
+    counts, index_pools = group_by_size(lengths)
     return PackingPlan(pack_histogram(counts, max_length), index_pools, max_length)
 
 
@@ -186,7 +195,7 @@ def _histogram_batched(lengths: Sequence[int], max_length: int) -> PackingPlan:
         >>> _histogram_batched([2] * 10 + [3] * 4, 8).templates
         {(2, 2, 2, 2): 2, (3, 3, 2): 2}
     """
-    counts, index_pools = group_by_size(lengths, max_length)
+    counts, index_pools = group_by_size(lengths)
     return PackingPlan(
         pack_histogram_batched(counts, max_length), index_pools, max_length
     )

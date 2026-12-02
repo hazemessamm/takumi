@@ -53,12 +53,15 @@ def stream_packed_bins(
             are shuffled together so consecutive bins tend to differ in shape,
             at the cost of ``O(total bins)`` of state.
 
-    Yields:
-        list[int]: Each bin as a list of dataset indices.
+    Returns:
+        Iterator[list[int]]: Each bin as a list of dataset indices, produced
+        lazily as the iterator is consumed.
 
     Raises:
-        ValueError: if a layout asks for more indices of some length than the
-            matching pool holds (inconsistent templates / index pools).
+        ValueError: When called, before any bin is produced: if any template
+            count is negative, if templates and index pools disagree on how
+            many sequences of each length exist, or if a dataset index
+            appears more than once across the pools.
 
     Example:
         >>> bins = stream_packed_bins(
@@ -68,6 +71,133 @@ def stream_packed_bins(
         ... )
         >>> list(bins)
         [[2, 3], [0, 1]]
+    """
+    # Checked here rather than in the generator, whose body would only run
+    # on the first next(): a bad blueprint fails at the call.
+    _check_blueprint(templates, index_pools)
+    return _stream_bins(templates, index_pools, seed, interleave)
+
+
+def _check_blueprint(
+    templates: Mapping[BinLayout, int],
+    index_pools: Mapping[int, Sequence[int]],
+) -> None:
+    """Check that templates use every pooled index exactly once.
+
+    Each length's demand is the number of times it appears across all bins;
+    it must equal the size of that length's pool. Too few indices would run
+    a pool dry partway through an epoch, and too many would silently leave
+    sequences out of it. No dataset index may appear twice, in one pool or
+    across two, or the epoch would emit that sequence twice.
+
+    Args:
+        templates (Mapping[tuple[int, ...], int]): Bin layout to bin count.
+        index_pools (Mapping[int, Sequence[int]]): Length to the dataset
+            indices with that length.
+
+    Raises:
+        ValueError: If any template count is negative, a length's demand and
+            pool size differ, or a dataset index appears more than once.
+
+    Example:
+        >>> _check_blueprint({(5, 5): 1, (4,): 2}, {5: [0, 1], 4: [2, 3]})
+        >>> _check_blueprint({(5,): 1}, {5: [0, 1]})
+        Traceback (most recent call last):
+        ...
+        ValueError: index pool for length 5 has 1 leftover index: templates use 1 index of that length, the pool has 2; templates and index pools disagree on how many sequences exist
+    """
+    demand: dict[int, int] = {}
+    for layout, count in templates.items():
+        if count < 0:
+            raise ValueError(
+                f"template count for {layout} must be >= 0, got {count}"
+            )
+        if count == 0:
+            continue
+        for length in layout:
+            demand[length] = demand.get(length, 0) + count
+
+    for length in sorted(demand):
+        needed = demand[length]
+        available = len(index_pools.get(length, ()))
+        if available < needed:
+            raise ValueError(
+                f"index pool for length {length} ran dry: templates use "
+                f"{needed} {_index_noun(needed)} of that length, the pool has "
+                f"{available}; templates and index pools disagree on how many "
+                f"sequences exist"
+            )
+    for length in sorted(index_pools):
+        needed = demand.get(length, 0)
+        available = len(index_pools[length])
+        if available > needed:
+            leftover = available - needed
+            raise ValueError(
+                f"index pool for length {length} has {leftover} leftover "
+                f"{_index_noun(leftover)}: templates use {needed} "
+                f"{_index_noun(needed)} of that length, the pool has "
+                f"{available}; templates and index pools disagree on how many "
+                f"sequences exist"
+            )
+
+    # Matching counts still let one index fill two slots, so it would be
+    # emitted twice per epoch. Sorting puts any repeat next to its twin.
+    pooled = [np.asarray(pool) for pool in index_pools.values() if len(pool)]
+    if pooled:
+        flat = np.sort(np.concatenate(pooled))
+        repeats = flat[1:][flat[1:] == flat[:-1]]
+        if repeats.size:
+            index = repeats[0]
+            lengths = sorted(
+                length
+                for length, pool in index_pools.items()
+                if len(pool) and np.any(np.asarray(pool) == index)
+            )
+            raise ValueError(
+                f"dataset index {index} appears "
+                f"{int(np.sum(flat == index))} times across the index pools "
+                f"(in the pools for lengths {lengths}); each sequence must "
+                f"appear exactly once"
+            )
+
+
+def _index_noun(count: int) -> str:
+    """``"index"`` for a count of 1, ``"indices"`` otherwise.
+
+    Args:
+        count (int): How many indices the message mentions.
+
+    Returns:
+        str: The noun to follow ``count``.
+
+    Example:
+        >>> _index_noun(1), _index_noun(0), _index_noun(3)
+        ('index', 'indices', 'indices')
+    """
+    return "index" if count == 1 else "indices"
+
+
+def _stream_bins(
+    templates: Mapping[BinLayout, int],
+    index_pools: Mapping[int, Sequence[int]],
+    seed: int | None,
+    interleave: bool,
+) -> Iterator[List[int]]:
+    """Yield one epoch's bins for a blueprint `_check_blueprint` accepted.
+
+    Args:
+        templates (Mapping[tuple[int, ...], int]): Bin layout to bin count.
+        index_pools (Mapping[int, Sequence[int]]): Length to the dataset
+            indices with that length.
+        seed (int | None): Seed for the draw and emission order.
+        interleave (bool): Shuffle individual bins instead of layouts.
+
+    Yields:
+        list[int]: Each bin as a list of dataset indices.
+
+    Example:
+        >>> list(_stream_bins({(5, 5): 1}, {5: [0, 1]}, seed=0, interleave=False))
+        [[0, 1]]
     """
     rng = np.random.default_rng(seed)
 
@@ -82,18 +212,10 @@ def stream_packed_bins(
         for length in sorted(index_pools)
     }
 
+    # _check_blueprint matched every pool's size to its demand, so no stream
+    # can run dry here.
     for layout in _emission_order(templates, rng, interleave):
-        row: List[int] = []
-        for length in layout:
-            stream = draw.get(length)
-            picked = next(stream, None) if stream is not None else None
-            if picked is None:
-                raise ValueError(
-                    f"index pool for length {length} ran dry; templates and "
-                    f"index pools disagree on how many sequences exist"
-                )
-            row.append(int(picked))
-        yield row
+        yield [int(next(draw[length])) for length in layout]
 
 
 def _emission_order(

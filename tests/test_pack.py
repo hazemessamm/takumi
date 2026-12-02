@@ -53,6 +53,44 @@ def test_pack_rejects_length_below_one_for_every_algorithm():
             pack([5, 0, 3], CAP, algorithm)
 
 
+def test_pack_rejects_length_exceeding_max_length_for_every_algorithm():
+    for algorithm in ["first_fit", "worst_fit", "histogram", "histogram_batched"]:
+        with pytest.raises(ValueError, match=f"exceeds max_length {CAP}"):
+            pack([5, CAP + 1, 3], CAP, algorithm)
+
+
+@pytest.mark.parametrize("bad_cap", [0, -5])
+def test_pack_rejects_non_positive_max_length_even_when_empty(bad_cap):
+    for algorithm in ["first_fit", "worst_fit", "histogram", "histogram_batched"]:
+        with pytest.raises(ValueError, match="max_length must be >= 1"):
+            pack([], bad_cap, algorithm)
+
+
+@pytest.mark.parametrize("packer", [pack_histogram, pack_histogram_batched])
+def test_histogram_packers_reject_negative_count(packer):
+    with pytest.raises(ValueError, match="must be >= 0"):
+        packer({5: -3}, CAP)
+
+
+def test_group_by_size_validates_lengths_and_capacity():
+    with pytest.raises(ValueError, match="must be at least 1"):
+        group_by_size([5, 0, 3], CAP)
+    with pytest.raises(ValueError, match="must be at least 1"):
+        group_by_size([5, -2, 3])
+    with pytest.raises(ValueError, match="max_length must be >= 1"):
+        group_by_size([5], 0)
+
+
+def test_packing_report_zero_and_negative_template_counts():
+    empty_report = PackingReport.from_templates({(5,): 0}, CAP)
+    assert empty_report.n_bins == 0
+    assert empty_report.bin_fullness_p50 == 0.0
+    assert empty_report.bin_fullness_p90 == 0.0
+    assert empty_report.bin_fullness_p99 == 0.0
+    with pytest.raises(ValueError, match="must be >= 0"):
+        PackingReport.from_templates({(5,): -1}, CAP)
+
+
 def test_histogram_returns_a_plan():
     assert isinstance(pack(LENGTHS, CAP, "histogram"), PackingPlan)
     assert isinstance(pack(LENGTHS, CAP, "histogram_batched"), PackingPlan)
@@ -120,6 +158,20 @@ def test_iter_bins_matches_free_function():
 def test_plan_direct_construction():
     plan = PackingPlan({(3,): 2}, {3: [0, 1]}, max_length=3)
     assert sorted(i for b in plan.iter_bins(seed=0) for i in b) == [0, 1]
+
+
+def test_plan_rejects_inconsistent_blueprint_when_built():
+    with pytest.raises(ValueError, match="leftover"):
+        PackingPlan({(3,): 1}, {3: [0, 1]}, max_length=3)
+    with pytest.raises(ValueError, match="ran dry"):
+        PackingPlan({(3,): 3}, {3: [0, 1]}, max_length=3)
+
+
+def test_plan_edited_after_construction_is_checked_per_epoch():
+    plan = PackingPlan({(3,): 2}, {3: [0, 1]}, max_length=3)
+    plan.templates[(3,)] = 1  # now leaves index 0 or 1 out
+    with pytest.raises(ValueError, match="leftover"):
+        plan.iter_bins(seed=0)
 
 
 def test_plan_report_matches_from_templates():

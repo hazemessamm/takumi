@@ -155,21 +155,22 @@ def pack_histogram_batched(
 
     Same inputs and output as pack_histogram, but fills a whole run of equal-length
     items per heap operation instead of one at a time, which is faster when many
-    items fit per bin. The packing is quality-equivalent to pack_histogram (bin
-    count matches on realistic inputs, differs by at most one bin on adversarial
-    ones); its templates tend to group more identical lengths per bin.
+    items fit per bin. Bin count matches pack_histogram closely on typical length
+    distributions (adversarial inputs can produce a larger gap); its templates tend
+    to group more identical lengths per bin.
 
     Args:
         counts (Mapping[int, int]): Length to how many sequences have it; each
-            length from 1 to ``max_length``.
-        max_length (int): Bin capacity in tokens.
+            length from 1 to ``max_length`` and each count ``>= 0``.
+        max_length (int): Bin capacity in tokens, ``>= 1``.
 
     Returns:
         dict[tuple[int, ...], int]: Bin layout (the lengths sharing a bin,
         longest first) to how many bins use it, in sorted key order.
 
     Raises:
-        ValueError: if any length is below 1 or exceeds ``max_length``.
+        ValueError: if ``max_length`` is below 1, any length is below 1 or
+            exceeds ``max_length``, or any count is negative.
 
     Example:
         >>> pack_histogram_batched({2: 10, 3: 4}, max_length=8)

@@ -129,14 +129,12 @@ from takumi.masking import (
 )
 
 diffusion = DiffusionMasker(
-    total_timesteps=1000,
     mask_token_id=3,
     special_token_ids=[0, 1, 2, 3],
     schedule="cosine",  # MaskGIT's; or "linear", "sqrt", or a callable
-    time="discrete",    # whole-number timesteps; "continuous" for real ones
 )
-result = diffusion(x, seed=10, timestep=500)
-result = diffusion(x, seed=10, timestep=torch.randint(0, 1001, (8,)))  # per row
+result = diffusion(x, seed=10, timestep=0.5)  # t in [0, 1]: 0 clean, 1 fully masked
+result = diffusion(x, seed=10, timestep=1 - torch.rand(8))  # per row, in (0, 1]
 
 maskgit = MaskGITMasker(mask_token_id=3, special_token_ids=[0, 1, 2, 3])
 result = maskgit(x, seed=10)  # each row draws its own timestep
@@ -147,32 +145,37 @@ result = maskgit(x, seed=10)  # each row draws its own timestep
 Every result also carries `result.timesteps`, one value per row (each row's
 noise level, for time-conditioned models; `None` for rates without time), and
 `result.weights`, the masked-diffusion ELBO weight, one per token like
-`labels`: each row's weight repeated along the row. Multiplying each masked
-token's cross-entropy by its weight and summing gives the MDLM / MD4
-objective, an upper bound on the negative log-likelihood. `ScheduleRate` (so
-`DiffusionMasker`) takes a required `time`: `"discrete"` for whole-number
-steps drawn from 1..T, which gets the exact discrete-time weight, or
-`"continuous"` for real-valued steps, which gets `p′(t)/p(t)`.
-`UniformTimestepRate` draws real `t`, so it always uses `p′(t)/p(t)`. Rates without time give weights of 1.
+`labels`. Multiplying each masked token's cross-entropy by its weight and
+summing gives the MDLM / MD4 objective, an upper bound on the negative
+log-likelihood. Time is continuous: `ScheduleRate` (so `DiffusionMasker`) and
+`UniformTimestepRate` paired with `Bernoulli` use `p′(t)/p(t)`, which
+estimates the ELBO when `t` is drawn uniformly from `(0, 1]` (`ScheduleRate`
+leaves the draw to you). `UniformTimestepRate` paired with `ExactCount`
+(`MaskGITMasker`) uses the exact any-order count-view weight
+`1 / (k * P(K = k))`. Rates without time give weights of 1.
 
 `elbo_loss` turns the per-token cross-entropy into the diffusion training
-loss: it sums each row's loss over the masked positions, multiplies by the
-row's weight, and divides by the number of real tokens, giving the NELBO per
-token. Pass `attention_mask=` on padded batches: padding is `-100` in the
-labels like any unmasked token, so only the mask keeps it out of the count.
-The labels and weights may come from a dict batch and stay on the CPU.
+loss: it sums each position's loss multiplied by its weight over eligible
+masked positions, and divides by the number of eligible (non-special,
+non-padding) tokens, giving the NELBO per token. `special_tokens_mask` (1 at
+special tokens such as BOS/EOS/SEP/PAD, 0 everywhere else; or `None` if there
+are none) is required so special tokens that can never be masked are excluded
+from the denominator. Pass `attention_mask=` as well on padded batches if
+padding is not already marked in `special_tokens_mask`. The labels, weights,
+and masks may come from a dict batch and stay on the CPU.
 
 ```python
 import torch.nn.functional as F
 from takumi.masking import elbo_loss
 
-steps = torch.randint(1, 1001, (8,))  # 1..T: step 0 masks nothing
-result = diffusion(x, seed=10, timestep=steps)
+t = 1 - torch.rand(8)  # uniform in (0, 1]: t = 0 masks nothing
+result = diffusion(x, seed=10, timestep=t)
 logits = model(result.sequences)                       # (B, L, V)
 labels = result.labels.view(-1)                        # (B*L,)
 ce = F.cross_entropy(logits.view(-1, logits.size(-1)), labels,
                      ignore_index=-100, reduction="none")  # (B*L,): per token
-loss = elbo_loss(ce, labels, result.weights)
+special_tokens_mask = ~torch.as_tensor(diffusion.eligible_mask(x.numpy()))
+loss = elbo_loss(ce, labels, result.weights, special_tokens_mask)
 ```
 
 `elbo_loss` flattens every input, so each may be `(B*L,)`, as above, or
@@ -181,17 +184,22 @@ and weighting after gives a different objective.
 
 The MLM maskers (weights of 1) don't need `elbo_loss`: their loss is the mean
 over the selected tokens, `F.cross_entropy(..., ignore_index=-100)`. Dividing
-by every token, as `elbo_loss` does, would scale it by the masking fraction.
+by every eligible token, as `elbo_loss` does, would scale it by the masking
+fraction.
 
-The weights are exact for independent per-token masking (`DiffusionMasker`
-without `focus`); with exact-count masking (`MaskGITMasker`) they are an
-approximation.
+The weights are exact for independent per-token masking (`DiffusionMasker`),
+for exact-count masking (`MaskGITMasker`), and for coupled multimodal
+diffusion (`MultiCorruptor`). A diffusion rate (`ScheduleRate`,
+`UniformTimestepRate`) is refused with any other selector or scheme, and
+with `focus`, rather than silently returning wrong weights.
 
-With real-valued `t`, rows near `t = 0` mask almost nothing and get huge
-weights, which can spike small-batch training. Every schedule takes an
-optional floor on the masking probability, e.g. `CosineSchedule(eps=1e-3)`:
-masking and both weights then use `eps + (1 - eps) * p(t)`, so weights stay
-near `1 / eps` or below. Integer timesteps are already capped at `T`.
+Rows near `t = 0` would mask almost nothing and get huge weights, which can
+spike small-batch training. So every schedule floors the masking probability
+at `eps` for `t > 0`, `1e-3` by default (MDLM's and LLaDA's value): masking
+and the weights use `eps + (1 - eps) * p(t)`, so weights stay near `1 / eps`
+or below. `t = 0` itself always masks nothing, so a modality at `t = 0` is a
+clean condition. Pass `eps=0` for the raw curve, e.g. `CosineSchedule(eps=0)`,
+or `CallableSchedule(fn, eps=0)` for your own `(step, total) -> float` curve.
 
 ### MaskGIT decoding
 
@@ -276,7 +284,7 @@ result = corruptor(x, seed=10)
 Available pieces:
 
 - rates — `FixedRate(rate)`, `BetaRate(mean, concentration)`,
-  `SampledRate(sampler)`, `ScheduleRate(total_timesteps, schedule, time=...)`,
+  `SampledRate(sampler)`, `ScheduleRate(schedule)` (timestep given per call),
   `UniformTimestepRate(schedule)` (one rate per row)
 - selectors — `Bernoulli()`, `FocusBiased(strategy, strength)`, `Spans(...)`,
   `ExactCount()`
@@ -290,8 +298,8 @@ result = corruptor(
     x,
     seed=10,                  # bit-exact reproducible call
     excluded_ids=[0, 1],      # overrides special_token_ids for this call
-    focus=focus_mask,         # (B, L) bool mask to bias selection toward
-    timestep=500,             # required by ScheduleRate (scalar or (B,)), ignored otherwise
+    focus=focus_mask,         # (B, L) bool mask to bias selection toward; MLM rates only
+    timestep=0.5,             # required by ScheduleRate, in [0, 1] (scalar or (B,)), ignored otherwise
 )
 ```
 

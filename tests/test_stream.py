@@ -150,13 +150,43 @@ def test_empty_layouts_yields_nothing():
 
 def test_exhausted_pool_raises():
     # Layout wants two length-5 indices but only one exists.
-    with pytest.raises(ValueError, match="ran dry"):
+    with pytest.raises(ValueError, match="ran dry: templates use 2 indices of that length, the pool has 1"):
         list(stream_packed_bins({(5, 5): 1}, {5: [0]}, seed=0))
 
 
 def test_missing_length_raises():
-    with pytest.raises(ValueError, match="ran dry"):
+    with pytest.raises(ValueError, match="length 9 ran dry: templates use 1 index of that length, the pool has 0"):
         list(stream_packed_bins({(9,): 1}, {5: [0]}, seed=0))
+
+
+def test_leftover_pool_indices_raise():
+    with pytest.raises(ValueError, match="1 leftover index: templates use 1 index of that length, the pool has 2"):
+        list(stream_packed_bins({(5,): 1}, {5: [0, 1]}, seed=0))
+
+
+def test_negative_template_count_raises():
+    with pytest.raises(ValueError, match="must be >= 0"):
+        list(stream_packed_bins({(5,): -1}, {5: [0]}, seed=0))
+
+
+def test_index_repeated_within_a_pool_raises():
+    # Counts match (two length-5 slots, two pooled indices) but both are 0,
+    # so sequence 0 would be emitted twice.
+    with pytest.raises(ValueError, match=r"dataset index 0 appears 2 times .*lengths \[5\]"):
+        stream_packed_bins({(5, 5): 1}, {5: [0, 0]}, seed=0)
+
+
+def test_index_shared_by_two_pools_raises():
+    with pytest.raises(ValueError, match=r"dataset index 3 appears 2 times .*lengths \[4, 5\]"):
+        stream_packed_bins({(5,): 1, (4,): 1}, {5: [3], 4: [3]}, seed=0)
+
+
+def test_bad_blueprint_raises_at_call_not_first_next():
+    # No list() or next(): the check runs before any iteration starts.
+    with pytest.raises(ValueError, match="leftover"):
+        stream_packed_bins({(5,): 1}, {5: [0, 1]}, seed=0)
+    with pytest.raises(ValueError, match="ran dry"):
+        stream_packed_bins({(5, 5): 1}, {5: [0]}, seed=0)
 
 
 def test_matches_random_pipeline():

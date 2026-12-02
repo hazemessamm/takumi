@@ -35,9 +35,17 @@ class StagedLinearScheduler(Scheduler):
         num_stages: int,
         total_steps: int,
     ):
-        if num_stages <= 0:
+        if (
+            isinstance(num_stages, bool)
+            or not isinstance(num_stages, int)
+            or num_stages <= 0
+        ):
             raise ValueError("num_stages must be a positive integer.")
-        if total_steps <= 0:
+        if (
+            isinstance(total_steps, bool)
+            or not isinstance(total_steps, int)
+            or total_steps <= 0
+        ):
             raise ValueError("total_steps must be a positive integer.")
         if total_steps < num_stages:
             raise ValueError(

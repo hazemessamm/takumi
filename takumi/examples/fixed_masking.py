@@ -1,17 +1,22 @@
 import os
-os.environ["TAKUMI_MASKING_BACKEND"] = "torch"
-from takumi.masking import Corruptor, Bernoulli, Mixed, BetaRate
-import torch
+
+os.environ["TAKUMI_MASKING_BACKEND"] = "jax"
+
+import numpy as np
+from takumi.masking import Bernoulli, Corruptor, FixedRate, MaskOnly, backend
 
 corruptor = Corruptor(
-    rate=BetaRate(0.15, 4.0),
+    rate=FixedRate(0.15),
     select=Bernoulli(),
-    corrupt=Mixed(mask_prob=0.8, mutate_prob=0.1, mask_token_id=3, valid_token_ids=[i for i in range(4, 100)]),
+    corrupt=MaskOnly(mask_token_id=3),
     special_token_ids=[0, 1, 2, 3],
 )
 
+x = backend.to_tensor(np.random.default_rng(0).integers(4, 100, size=(1, 200)))
+num_iters = 1000
+avg = 0.0
+for _ in range(num_iters):
+    output = corruptor(x)
+    avg += float(backend.cast(output.masked, "float32").mean())
 
-x = torch.randint(4, 100, (1, 200))
-output = corruptor(x, 10)
-
-print(output)
+print("Average:", avg / num_iters)

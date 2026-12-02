@@ -45,6 +45,12 @@ class CorruptionScheme:
     original tokens. The scheme owns all corruption-specific state (the mask
     token, the substitution vocabulary).
 
+    Attributes:
+        mask_token_id (int | None): The id the scheme writes at masked
+            positions, or None if it has no mask token.
+            `Corruptor.corrupt_positions` writes it at forced positions, so
+            forcing needs a scheme that sets it.
+
     Example:
         >>> import numpy as np
         >>> class Zero(CorruptionScheme):
@@ -57,6 +63,8 @@ class CorruptionScheme:
         >>> seq.tolist()
         [[5, 0, 0]]
     """
+
+    mask_token_id: typing.Optional[int] = None
 
     def __call__(
         self,
@@ -130,7 +138,7 @@ class MaskOnly(CorruptionScheme):
         """
         sequences[selected] = self.mask_token_id
         none = np.zeros_like(selected)
-        return SplitMasks(masked=selected, mutated=none, kept=none.copy())
+        return SplitMasks(masked=selected.copy(), mutated=none, kept=none.copy())
 
 
 class Mixed(CorruptionScheme):

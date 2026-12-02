@@ -39,13 +39,21 @@ class LinearScheduler(Scheduler):
         total_steps: int,
     ):
         validate_lengths(initial_weights, final_weights)
+        if len(initial_weights) == 0:
+            raise ValueError("weight lists must be non-empty")
         ensure_non_negative(initial_weights, name="initial_weights")
         ensure_non_negative(final_weights, name="final_weights")
-        if total_steps <= 0:
-            raise ValueError(f"total_steps must be > 0, got {total_steps}")
+        if (
+            isinstance(total_steps, bool)
+            or not isinstance(total_steps, int)
+            or total_steps <= 0
+        ):
+            raise ValueError(
+                f"total_steps must be a positive integer, got {total_steps}"
+            )
         super().__init__(initial_value=0, final_value=total_steps)
-        self.initial_weights = initial_weights
-        self.final_weights = final_weights
+        self.initial_weights = [float(w) for w in initial_weights]
+        self.final_weights = [float(w) for w in final_weights]
         self.total_steps = total_steps
 
     def sample(self) -> List[float]:

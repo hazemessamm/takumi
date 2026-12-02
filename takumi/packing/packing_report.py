@@ -126,6 +126,8 @@ class PackingReport:
             dtype=np.int64,
             count=len(items),
         )
+        if (multiplicity < 0).any():
+            raise ValueError("template counts must be >= 0")
         n_sequences = sum(len(template) * count for template, count in items)
         return cls._reduce(bin_sums, multiplicity, n_sequences, max_length)
 
@@ -232,13 +234,15 @@ def _fullness_percentiles(
         >>> _fullness_percentiles(np.array([5, 10]), np.array([3, 1]), 10)
         (0.5, 1.0, 1.0)
     """
-    if bin_sums.size == 0 or max_length == 0:
+    if bin_sums.size == 0 or max_length <= 0:
         return (0.0, 0.0, 0.0)
 
     order = np.argsort(bin_sums, kind="stable")
     sorted_sums = bin_sums[order]
     cumulative = np.cumsum(multiplicity[order])
     total = int(cumulative[-1])
+    if total <= 0:
+        return (0.0, 0.0, 0.0)
 
     ranks = np.ceil(np.array(_PERCENTILES) / 100.0 * total)
     picks = np.searchsorted(cumulative, ranks, side="left")

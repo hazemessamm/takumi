@@ -71,6 +71,16 @@ class MLMProbabilitySampler:
         self.mlm_probs = np.asarray(mlm_probs, dtype=np.float64)
         self.masking_probs = np.asarray(masking_probs, dtype=np.float64)
         self.mutation_probs = np.asarray(mutation_probs, dtype=np.float64)
+        if (self.mlm_probs > 1.0).any():
+            raise ValueError(
+                f"mlm_probs must be in [0, 1]; got {mlm_probs}"
+            )
+        if (self.masking_probs + self.mutation_probs > 1.0).any():
+            raise ValueError(
+                "masking_probs + mutation_probs must be <= 1 for every "
+                f"candidate; got masking={masking_probs}, "
+                f"mutation={mutation_probs}"
+            )
         self.scheduler = scheduler
 
     @property
@@ -202,6 +212,11 @@ class MLMProbabilitySampler:
         """
         rng = np.random.default_rng(rng)
         weights = np.asarray(self.scheduler.sample(), dtype=np.float64)
+        if weights.ndim != 1 or len(weights) != self.num_candidates:
+            raise ValueError(
+                f"scheduler returned {weights.shape} weights, expected "
+                f"({self.num_candidates},)"
+            )
         ensure_non_negative(weights, name="scheduler weights")
         total = weights.sum()
         if total > 0:

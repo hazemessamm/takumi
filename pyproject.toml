@@ -36,3 +36,10 @@ version = ">=3.26"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.pyright]
+# takumi.packing._core is compiled. The editable install keeps the .so under
+# build/ and loads it through an import hook Pylance cannot follow, so Pylance
+# finds _core.pyi but reports "could not be resolved from source". The stub is
+# all type checking needs, so the warning is noise.
+reportMissingModuleSource = "none"

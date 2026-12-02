@@ -20,6 +20,7 @@ from takumi.masking.rates import ScheduleRate
 from takumi.masking.rates import UniformTimestepRate
 from takumi.masking.schemes import MaskOnly
 from takumi.masking.schemes import Mixed
+from takumi.masking.selectors import Bernoulli
 from takumi.masking.selectors import ExactCount
 from takumi.masking.selectors import FocusBiased
 from takumi.masking.selectors import Spans
@@ -179,45 +180,35 @@ class CategoricalMasker(Corruptor):
 class DiffusionMasker(Corruptor):
     """Mask-only corruption at a schedule-driven timestep rate.
 
-    Call with ``timestep=`` in ``[0, total_timesteps]``, a scalar or one per
-    row. ``time`` says whether those timesteps are whole-number steps or
-    real values, which picks the ELBO weight in ``result.weights``; see
-    `ScheduleRate`.
+    Call with ``timestep=`` in ``[0, 1]``, a scalar or one per row, drawn
+    uniformly from ``(0, 1]`` for the ELBO weights in ``result.weights``;
+    see `ScheduleRate`. Positions are selected by independent `Bernoulli`
+    draws, which those weights assume, so the call takes no ``focus``.
 
     Args:
-        total_timesteps (int): ``T``, ``> 0``.
         mask_token_id (int): The mask token's id.
         special_token_ids (Sequence[int]): Ids never selected.
         schedule (str | MaskSchedule | Callable[[float, float], float]):
             The schedule; see `resolve_schedule`.
-        focus_strategy (str): `FocusBiased` strategy for call-time ``focus``.
-        focus_strength (float): `FocusBiased` strength, ``>= 0``.
-        time (str): ``"discrete"`` or ``"continuous"``; required.
 
     Example:
         >>> import numpy as np
-        >>> masker = DiffusionMasker(1000, mask_token_id=3, special_token_ids=[0],
-        ...                          time="discrete")
+        >>> masker = DiffusionMasker(mask_token_id=3, special_token_ids=[0])
         >>> tokens = np.full((2, 1000), 50)
-        >>> result = masker(tokens, seed=0, timestep=np.array([0, 500]))
+        >>> result = masker(tokens, seed=0, timestep=np.array([0.0, 0.5]))
         >>> [round(float(m), 1) for m in result.masked.mean(axis=1)]
         [0.0, 0.7]
     """
 
     def __init__(
         self,
-        total_timesteps: int,
         mask_token_id: int,
         special_token_ids: typing.Sequence[int],
         schedule: typing.Union[str, typing.Callable] = "cosine",
-        focus_strategy: str = "multiplicative",
-        focus_strength: float = 2.0,
-        *,
-        time: str,
     ):
         super().__init__(
-            rate=ScheduleRate(total_timesteps, schedule, time=time),
-            select=FocusBiased(focus_strategy, focus_strength),
+            rate=ScheduleRate(schedule),
+            select=Bernoulli(),
             corrupt=MaskOnly(mask_token_id),
             special_token_ids=special_token_ids,
         )

@@ -66,9 +66,16 @@ class SharedCounter:
     """
 
     def __init__(self, initial_value: int, final_value: int):
+        initial_value = int(initial_value)
+        final_value = int(final_value)
+        if initial_value > final_value:
+            raise ValueError(
+                f"initial_value ({initial_value}) must be <= final_value "
+                f"({final_value})"
+            )
         self.initial_value = initial_value
         self.final_value = final_value
-        self._value = mp.get_context("spawn").Value("i", initial_value)
+        self._value = mp.get_context("spawn").Value("q", initial_value)
 
     def step(self):
         """Increment by one under the lock, stopping at ``final_value``.

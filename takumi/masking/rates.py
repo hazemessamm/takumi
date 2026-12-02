@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import math
 import typing
 
 import numpy as np
 
+from takumi.masking import backend
 from takumi.masking.context import CallContext
 from takumi.masking.schedules import MaskSchedule
 from takumi.masking.schedules import resolve_schedule
@@ -28,10 +30,10 @@ def _checked_rate(schedule: MaskSchedule, step: float, total: float) -> float:
 
     Example:
         >>> from takumi.masking import LinearSchedule
-        >>> _checked_rate(LinearSchedule(), 1, 4)
+        >>> _checked_rate(LinearSchedule(eps=0), 1, 4)
         0.25
-        >>> round(_checked_rate(LinearSchedule(eps=0.1), 0, 4), 3)
-        0.1
+        >>> round(_checked_rate(LinearSchedule(eps=0.1), 1, 4), 3)  # 0.1 + 0.9 * 0.25
+        0.325
     """
     p = float(schedule(float(step), float(total)))
     if not (0.0 <= p <= 1.0):
@@ -50,19 +52,17 @@ class RateDraw(typing.NamedTuple):
         rate (float | np.ndarray of float, shape (B,)): The selection rate,
             shared or per row.
         timesteps (np.ndarray of float, shape (B,) | None): Each row's
-            timestep in the policy's own units (``[0, total_timesteps]`` for
-            `ScheduleRate`, ``(0, 1]`` for `UniformTimestepRate`), or None
-            for a policy without time.
+            timestep in ``[0, 1]``, or None for a policy without time.
         weights (np.ndarray of float, shape (B,) | None): Each row's ELBO
             loss weight. ``draw`` may leave it None, which calling the
             policy turns into ones.
 
     Example:
         >>> import numpy as np
-        >>> from takumi.masking import CallContext
+        >>> from takumi.masking import CallContext, LinearSchedule
         >>> ctx = CallContext(rng=np.random.default_rng(0), batch_size=2,
-        ...                   timestep=np.array([25, 50]))
-        >>> policy = ScheduleRate(100, "linear", time="discrete")
+        ...                   timestep=np.array([0.25, 0.5]))
+        >>> policy = ScheduleRate(LinearSchedule(eps=0))  # no floor: p(t) = t
         >>> rate, timesteps, weights = policy(ctx)
         >>> rate.tolist(), weights.round(6).tolist()
         ([0.25, 0.5], [4.0, 2.0])
@@ -236,11 +236,11 @@ class BetaRate(RatePolicy):
     """
 
     def __init__(self, mean: float, concentration: float):
-        if not (0.0 < mean < 1.0):
+        if not (math.isfinite(mean) and 0.0 < mean < 1.0):
             raise ValueError(f"mean must be in (0, 1), got {mean}")
-        if concentration <= 0.0:
+        if not (math.isfinite(concentration) and concentration > 0.0):
             raise ValueError(
-                f"concentration must be > 0, got {concentration}"
+                f"concentration must be finite and > 0, got {concentration}"
             )
         self._alpha = float(mean * concentration)
         self._beta = float((1.0 - mean) * concentration)
@@ -264,67 +264,65 @@ class BetaRate(RatePolicy):
         return float(ctx.rng.beta(self._alpha, self._beta))
 
 
-class ScheduleRate(RatePolicy):
-    """Rate read from a diffusion `MaskSchedule` at ``ctx.timestep``.
+class TimestepRatePolicy(RatePolicy):
+    """Base class for rate policies with a notion of time: diffusion rates.
 
-    Endpoints with the built-in schedules: ``t = 0`` gives ``0`` (nothing
-    masked; ``eps`` with a floored schedule) and ``t = T`` gives ``1``
-    (every eligible position masked).
-    A ``(B,)`` timestep gives one rate per row.
+    A subclass's `draw` returns a `RateDraw` with each row's timestep and
+    ELBO weight. `MultiCorruptor` uses this class to tell diffusion
+    modalities from MLM ones: linked modalities whose rate policies are
+    instances of it are corrupted as diffusion, and linked modalities whose
+    policies are not are corrupted as MLM. `ScheduleRate` and
+    `UniformTimestepRate` are the built-in subclasses.
 
-    ``time`` states how your timesteps are drawn, which decides the ELBO
-    weight: ``"discrete"`` for whole-number steps drawn from ``1..T`` (the
-    schedule's exact ``discrete_elbo_weight``), ``"continuous"`` for
-    real-valued steps in ``[0, T]`` (its ``continuous_elbo_weight``,
-    ``p'(t) / p(t)``).
+    Example:
+        >>> from takumi.masking import BetaRate
+        >>> isinstance(ScheduleRate(), TimestepRatePolicy)
+        True
+        >>> isinstance(BetaRate(0.15, 4.0), TimestepRatePolicy)
+        False
+    """
+
+
+class ScheduleRate(TimestepRatePolicy):
+    """Rate read from a diffusion `MaskSchedule` at a caller-given timestep.
+
+    The call passes ``timestep=`` in ``[0, 1]``, a scalar or one per row:
+    ``0`` masks nothing, whatever the schedule's ``eps``, so it conditions
+    on a clean sequence, and with the built-in schedules ``1`` masks every
+    eligible position. Each row's ELBO
+    weight is the schedule's ``continuous_elbo_weight``, ``p'(t) / p(t)``,
+    which estimates the ELBO when ``t`` is drawn uniformly from ``(0, 1]``;
+    `UniformTimestepRate` draws it for you.
 
     Args:
-        total_timesteps (int): ``T``, the number of timesteps, ``> 0``.
         schedule (str | MaskSchedule | Callable[[float, float], float]):
-            The schedule; see `resolve_schedule`.
-        time (str): ``"discrete"`` or ``"continuous"``; required, so the
-            weights always match how timesteps are drawn.
+            The schedule, evaluated with ``total = 1``; see
+            `resolve_schedule`.
 
     Raises:
-        ValueError: If ``total_timesteps`` is not positive, ``time`` is not
-            ``"discrete"`` or ``"continuous"``, or the schedule cannot be
-            resolved.
+        ValueError: If the schedule cannot be resolved.
 
     Example:
         >>> import numpy as np
         >>> from takumi.masking import Bernoulli, Corruptor, MaskOnly
-        >>> policy = ScheduleRate(10, time="discrete")
-        >>> corruptor = Corruptor(policy, Bernoulli(), MaskOnly(3), [0])
+        >>> corruptor = Corruptor(ScheduleRate(), Bernoulli(), MaskOnly(3), [0])
         >>> tokens = np.full((2, 6), 7)
-        >>> result = corruptor(tokens, seed=0, timestep=np.array([0, 10]))
+        >>> result = corruptor(tokens, seed=0, timestep=np.array([0.0, 1.0]))
         >>> result.masked.sum(axis=1).tolist()
         [0, 6]
     """
 
     def __init__(
         self,
-        total_timesteps: int,
         schedule: typing.Union[str, typing.Callable] = "cosine",
-        *,
-        time: str,
     ):
-        if total_timesteps <= 0:
-            raise ValueError(
-                f"total_timesteps must be > 0, got {total_timesteps}"
-            )
-        if time not in ("discrete", "continuous"):
-            raise ValueError(
-                f"time must be 'discrete' or 'continuous', got {time!r}"
-            )
-        self.total_timesteps = int(total_timesteps)
         self.schedule = resolve_schedule(schedule)
-        self.time = time
 
-    def rate_at(self, timestep: typing.Union[int, float]) -> float:
+    def rate_at(self, timestep: float) -> float:
         """Rate the schedule prescribes at ``timestep``, range-checked.
 
         Args:
-            timestep (int | float): Timestep in ``[0, total_timesteps]``.
+            timestep (float): Timestep in ``[0, 1]``.
 
         Returns:
             float: Rate in ``[0, 1]``.
@@ -334,51 +332,44 @@ class ScheduleRate(RatePolicy):
                 returns a rate outside ``[0, 1]``.
 
         Example:
-            >>> ScheduleRate(1000, "linear", time="discrete").rate_at(250)
+            >>> from takumi.masking import LinearSchedule
+            >>> ScheduleRate(LinearSchedule(eps=0)).rate_at(0.25)
             0.25
+            >>> round(ScheduleRate("linear").rate_at(0.25), 5)  # default eps = 1e-3
+            0.25075
         """
-        if not (0 <= timestep <= self.total_timesteps):
-            raise ValueError(
-                f"timestep must be in [0, {self.total_timesteps}], "
-                f"got {timestep}"
-            )
-        return _checked_rate(self.schedule, timestep, self.total_timesteps)
+        if not (0.0 <= timestep <= 1.0):
+            raise ValueError(f"timestep must be in [0, 1], got {timestep}")
+        return _checked_rate(self.schedule, timestep, 1.0)
 
     def draw(self, ctx: CallContext) -> RateDraw:
         """Rate at ``ctx.timestep``, with each row's timestep and ELBO weight.
 
         A scalar timestep gives one rate shared by every row; a ``(B,)``
-        timestep gives one per row. The weights follow ``time``: the exact
-        ``schedule.discrete_elbo_weight`` for ``"discrete"``, the schedule's
-        ``continuous_elbo_weight`` for ``"continuous"``.
+        timestep gives one per row. The weights are the schedule's
+        ``continuous_elbo_weight``, ``p'(t) / p(t)``.
 
         Args:
             ctx (CallContext): Supplies ``ctx.timestep``, a scalar or a
-                ``(B,)`` array in ``[0, total_timesteps]``, and
-                ``ctx.batch_size``.
+                ``(B,)`` array in ``[0, 1]``, and ``ctx.batch_size``.
 
         Returns:
             RateDraw: ``(rate, timesteps, weights)``, with ``timesteps`` in
-            ``[0, total_timesteps]``.
+            ``[0, 1]``.
 
         Raises:
-            ValueError: If ``ctx.timestep`` is missing or out of range, or
-                ``time`` is ``"discrete"`` and a timestep is not a whole
-                number.
+            ValueError: If ``ctx.timestep`` is missing or outside ``[0, 1]``.
 
         Example:
             >>> import numpy as np
-            >>> from takumi.masking import CallContext
+            >>> from takumi.masking import CallContext, CosineSchedule, LinearSchedule
             >>> ctx = CallContext(rng=np.random.default_rng(0), batch_size=2,
-            ...                   timestep=np.array([1, 3]))
-            >>> ScheduleRate(4, "linear", time="discrete")(ctx).rate.tolist()
+            ...                   timestep=np.array([0.25, 0.75]))
+            >>> ScheduleRate(LinearSchedule(eps=0))(ctx).rate.tolist()
             [0.25, 0.75]
-            >>> ctx.timestep = np.array([50, 100])
-            >>> discrete = ScheduleRate(100, "cosine", time="discrete")
-            >>> discrete(ctx).weights.round(3).tolist()
-            [1.583, 0.012]
-            >>> continuous = ScheduleRate(100, "cosine", time="continuous")
-            >>> continuous(ctx).weights.round(3).tolist()  # p'(t) / p(t)
+            >>> ctx.timestep = np.array([0.5, 1.0])
+            >>> cosine = ScheduleRate(CosineSchedule(eps=0))
+            >>> cosine(ctx).weights.round(3).tolist()  # p'(t) / p(t)
             [1.571, 0.0]
         """
         if ctx.timestep is None:
@@ -386,33 +377,22 @@ class ScheduleRate(RatePolicy):
                 "ScheduleRate needs a timestep; pass timestep=... to the "
                 "corruptor call"
             )
-        timesteps = np.asarray(ctx.timestep, dtype=np.float64)
+        timesteps = np.asarray(backend.to_numpy(ctx.timestep), dtype=np.float64)
         if timesteps.ndim == 0:
             rate = self.rate_at(float(timesteps))
             timesteps = np.full(ctx.batch_size, float(timesteps))
         else:
             rates = [self.rate_at(t) for t in timesteps.ravel()]
             rate = np.array(rates).reshape(timesteps.shape)
-        if self.time == "discrete":
-            if not np.all(timesteps == np.round(timesteps)):
-                raise ValueError(
-                    "time='discrete' needs whole-number timesteps; use "
-                    "time='continuous' for real-valued ones"
-                )
-            weights = [
-                self.schedule.discrete_elbo_weight(t, self.total_timesteps)
-                for t in timesteps.ravel()
-            ]
-        else:
-            weights = [
-                self.schedule.continuous_elbo_weight(t, self.total_timesteps)
-                for t in timesteps.ravel()
-            ]
+        weights = [
+            self.schedule.continuous_elbo_weight(t, 1.0)
+            for t in timesteps.ravel()
+        ]
         weights = np.array(weights).reshape(timesteps.shape)
         return RateDraw(rate, timesteps, weights)
 
 
-class UniformTimestepRate(RatePolicy):
+class UniformTimestepRate(TimestepRatePolicy):
     """Per-row rate from a `MaskSchedule` at a fresh ``t ~ U(0, 1]``.
 
     MaskGIT's training recipe: every sequence gets its own noise level, so
@@ -453,9 +433,9 @@ class UniformTimestepRate(RatePolicy):
 
         Example:
             >>> import numpy as np
-            >>> from takumi.masking import CallContext
+            >>> from takumi.masking import CallContext, LinearSchedule
             >>> ctx = CallContext(rng=np.random.default_rng(0), batch_size=3)
-            >>> rate, t, weights = UniformTimestepRate("linear")(ctx)
+            >>> rate, t, weights = UniformTimestepRate(LinearSchedule(eps=0))(ctx)
             >>> bool(np.allclose(rate, t)), bool(np.allclose(weights, 1 / t))
             (True, True)
         """

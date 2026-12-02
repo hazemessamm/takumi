@@ -2,22 +2,40 @@
 
 from __future__ import annotations
 
+import math
 import typing
 
 import numpy as np
 import torch
 
 
-def to_tensor(x: np.ndarray) -> torch.Tensor:
+def device_of(x: typing.Any) -> typing.Optional[torch.device]:
+    """Return the device of a torch tensor, or None for non-tensors.
+
+    Args:
+        x (Any): Array or tensor.
+
+    Returns:
+        torch.device | None: ``x.device`` when ``x`` is a ``torch.Tensor``.
+    """
+    return x.device if isinstance(x, torch.Tensor) else None
+
+
+def to_tensor(
+    x: np.ndarray | torch.Tensor,
+    *,
+    device: typing.Any = None,
+) -> torch.Tensor:
     """Wrap an array as a torch tensor, sharing memory where possible.
 
     Args:
         x (np.ndarray | torch.Tensor, any shape): Data to wrap. A tensor is
-            returned unchanged.
+            returned unchanged unless ``device`` moves it.
+        device (torch.device | str | None): Optional target device.
 
     Returns:
-        torch.Tensor: Same shape and values as ``x``, on the CPU when ``x``
-        is a NumPy array.
+        torch.Tensor: Same shape and values as ``x``, on ``device`` (or CPU
+        when ``x`` is a NumPy array and ``device`` is None).
 
     Example:
         >>> import numpy as np
@@ -25,13 +43,34 @@ def to_tensor(x: np.ndarray) -> torch.Tensor:
         >>> type(t).__name__, tuple(t.shape)
         ('Tensor', (2, 2))
     """
-    if isinstance(x, torch.Tensor):
-        return x
-    return torch.as_tensor(x)
+    tensor = x if isinstance(x, torch.Tensor) else torch.as_tensor(x)
+    if device is not None and tensor.device != torch.device(device):
+        tensor = tensor.to(device)
+    return tensor
 
 
-def to_numpy(x: torch.Tensor) -> np.ndarray:
+def cast(x: np.ndarray | torch.Tensor, dtype: typing.Union[str, torch.dtype]):
+    """Cast a tensor or NumPy array to ``dtype``.
+
+    Args:
+        x (torch.Tensor | np.ndarray): Input array or tensor.
+        dtype (str | torch.dtype): Target dtype name (e.g. ``"float32"``) or
+            ``torch.dtype``.
+
+    Returns:
+        torch.Tensor | np.ndarray: Cast array in the input's type.
+    """
+    if isinstance(x, np.ndarray):
+        return x.astype(dtype)
+    target = getattr(torch, dtype) if isinstance(dtype, str) else dtype
+    return to_tensor(x).to(target)
+
+
+def to_numpy(x: np.ndarray | torch.Tensor | typing.Sequence) -> np.ndarray:
     """Copy a tensor to the CPU and view it as a NumPy array.
+
+    Detaches tensors with gradients and upcasts bfloat16 to float32 so NumPy
+    conversion always succeeds.
 
     Args:
         x (torch.Tensor | np.ndarray | Sequence, any shape): Tensor on any
@@ -49,7 +88,10 @@ def to_numpy(x: torch.Tensor) -> np.ndarray:
         (1, 2)
     """
     if isinstance(x, torch.Tensor):
-        return x.cpu().numpy()
+        t = x.detach().cpu()
+        if t.dtype == torch.bfloat16:
+            t = t.float()
+        return t.numpy()
     return np.asarray(x)
 
 
@@ -67,7 +109,7 @@ def framework():
 
 
 def sample(
-    logits: torch.Tensor,
+    logits: np.ndarray | torch.Tensor,
     mask_token_id: typing.Optional[int] = None,
     temperature: float = 1.0,
     rng: typing.Union[np.random.Generator, int, None] = None,
@@ -110,12 +152,24 @@ def sample(
         >>> sampled.tolist()
         [[1, 1]]
     """
-    if temperature < 0.0:
-        raise ValueError(f"temperature must be >= 0, got {temperature}")
+    if not (math.isfinite(temperature) and temperature >= 0.0):
+        raise ValueError(
+            f"temperature must be finite and >= 0, got {temperature}"
+        )
     logits = to_tensor(logits).float()
-    if mask_token_id is not None and mask_token_id < logits.shape[-1]:
-        logits = logits.clone()
-        logits[..., mask_token_id] = float("-inf")
+    vocab = logits.shape[-1]
+    if mask_token_id is not None:
+        if mask_token_id < 0:
+            raise ValueError(
+                f"mask_token_id must be >= 0, got {mask_token_id}"
+            )
+        if mask_token_id < vocab:
+            if vocab == 1:
+                raise ValueError(
+                    "cannot block the only token in a size-1 vocabulary"
+                )
+            logits = logits.clone()
+            logits[..., mask_token_id] = float("-inf")
 
     if temperature == 0.0:
         sampled = logits.argmax(dim=-1)
@@ -128,7 +182,11 @@ def sample(
             generator.manual_seed(
                 int(np.random.default_rng(rng).integers(2**63))
             )
-        tempered = torch.softmax(logits / temperature, dim=-1)
+        # Shift by finite row max before dividing by temperature so small
+        # temperatures never overflow float32 into inf / NaN.
+        max_val = logits.amax(dim=-1, keepdim=True)
+        shift = torch.where(torch.isfinite(max_val), max_val, 0.0)
+        tempered = torch.softmax((logits - shift) / temperature, dim=-1)
         flat = tempered.reshape(-1, tempered.shape[-1])
         sampled = torch.multinomial(flat, 1, generator=generator)
         sampled = sampled.reshape(logits.shape[:-1])
@@ -139,7 +197,8 @@ def sample(
 
 
 def token_probs(
-    logits: torch.Tensor, tokens: torch.Tensor
+    logits: np.ndarray | torch.Tensor,
+    tokens: np.ndarray | torch.Tensor,
 ) -> torch.Tensor:
     """Probability the model gives each given token, on the logits' device.
 
@@ -154,8 +213,8 @@ def token_probs(
 
     Returns:
         torch.Tensor of float32, shape (B, L): Softmax probability of each
-        token. Positions holding an id ``>= V``, such as a mask id the
-        output layer does not predict, get 0.
+        token. Positions holding an id outside ``[0, V)``, such as a mask id
+        the output layer does not predict, get 0.
 
     Example:
         >>> import torch
@@ -170,8 +229,10 @@ def token_probs(
     tokens = to_tensor(tokens).to(device=logits.device, dtype=torch.long)
     vocab = logits.shape[-1]
     probs = torch.softmax(logits, dim=-1)
-    picked = probs.gather(-1, tokens.clamp(max=vocab - 1).unsqueeze(-1))
-    return torch.where(tokens < vocab, picked.squeeze(-1), 0.0)
+    valid = (tokens >= 0) & (tokens < vocab)
+    safe = tokens.clamp(min=0, max=vocab - 1)
+    picked = probs.gather(-1, safe.unsqueeze(-1))
+    return torch.where(valid, picked.squeeze(-1), 0.0)
 
 
 def loss_sums(
@@ -179,8 +240,9 @@ def loss_sums(
     labels: torch.Tensor,
     weights: torch.Tensor,
     attention_mask: typing.Optional[torch.Tensor] = None,
+    special_tokens_mask: typing.Optional[torch.Tensor] = None,
 ) -> typing.Tuple[torch.Tensor, torch.Tensor]:
-    """Weighted loss and token count for `elbo_loss`, on the loss's device.
+    """Weighted loss and eligible-token count for `elbo_loss`, on the loss's device.
 
     Flattens every input, moves it to the loss's device and sums in
     float32, so CPU-side corruption outputs and a bfloat16 loss work as
@@ -194,16 +256,22 @@ def loss_sums(
         weights (torch.Tensor of float, shape (B*L,) or (B, L)): Each
             position's loss weight.
         attention_mask (torch.Tensor, shape (B*L,) or (B, L) | None):
-            Nonzero at real tokens; positions outside it take no loss and
-            are not counted. None counts every position.
+            Nonzero at non-padding tokens; positions outside it take no loss
+            and are not counted. None treats every position as non-padding.
+        special_tokens_mask (torch.Tensor, shape (B*L,) or (B, L) | None):
+            Nonzero (1) at special tokens (BOS, EOS, PAD, etc.) and 0
+            everywhere else; special positions take no loss and are not
+            counted. None treats no position as special.
 
     Returns:
         tuple[torch.Tensor, torch.Tensor]: Two scalars: the weighted loss
-        summed over the labelled positions, and the number of real tokens.
+        summed over the eligible labelled positions, and the number of
+        eligible tokens.
 
     Raises:
-        ValueError: If ``token_loss`` does not hold one loss per position,
-            such as a ``reduction="mean"`` scalar.
+        ValueError: If ``token_loss``, ``weights``, ``attention_mask``, or
+            ``special_tokens_mask`` does not match the number of positions in
+            ``labels``.
 
     Example:
         >>> import torch
@@ -213,22 +281,47 @@ def loss_sums(
         >>> [s.item() for s in loss_sums(loss, labels, weights)]
         [9.0, 4]
     """
-    loss = token_loss.reshape(-1).float()
+    loss = to_tensor(token_loss).reshape(-1).float()
     device = loss.device
-    labels = labels.reshape(-1).to(device)
+    labels = to_tensor(labels, device=device).reshape(-1)
     if loss.shape != labels.shape:
         raise ValueError(
             "token_loss must hold one loss per position; use reduction='none'"
         )
-    weights = weights.reshape(-1).to(device, torch.float32)
+    weights = to_tensor(weights, device=device).reshape(-1).to(torch.float32)
+    if weights.shape != loss.shape:
+        raise ValueError(
+            f"weights must hold one weight per position ({loss.shape[0]}), "
+            f"got {weights.shape[0]}"
+        )
     selected = labels != -100
-    if attention_mask is None:
+    eligible: typing.Optional[torch.Tensor] = None
+    if attention_mask is not None:
+        real = to_tensor(attention_mask, device=device).reshape(-1).bool()
+        if real.shape != loss.shape:
+            raise ValueError(
+                f"attention_mask must hold one entry per position "
+                f"({loss.shape[0]}), got {real.shape[0]}"
+            )
+        eligible = real
+    if special_tokens_mask is not None:
+        non_special = ~to_tensor(
+            special_tokens_mask, device=device
+        ).reshape(-1).bool()
+        if non_special.shape != loss.shape:
+            raise ValueError(
+                f"special_tokens_mask must hold one entry per position "
+                f"({loss.shape[0]}), got {non_special.shape[0]}"
+            )
+        eligible = non_special if eligible is None else (eligible & non_special)
+    if eligible is None:
         tokens = torch.tensor(loss.numel(), device=device)
     else:
-        real = attention_mask.reshape(-1).to(device).bool()
-        selected = selected & real
-        tokens = real.sum()
-    return (torch.where(selected, loss, 0.0) * weights).sum(), tokens
+        selected = selected & eligible
+        tokens = eligible.sum()
+    safe_loss = torch.where(selected, loss, 0.0)
+    safe_weights = torch.where(selected, weights, 0.0)
+    return (safe_loss * safe_weights).sum(), tokens
 
 
-ArrayLike: typing.TypeAlias = torch.Tensor
+ArrayLike = torch.Tensor

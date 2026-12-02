@@ -2,21 +2,45 @@
 
 from __future__ import annotations
 
+import math
 import typing
 
 import jax
 import numpy as np
 
 
-def to_tensor(x) -> jax.numpy.ndarray:
+def device_of(x: typing.Any) -> typing.Optional[jax.Device]:
+    """Return the single device a JAX array lives on, or None.
+
+    Args:
+        x (Any): Array or tensor.
+
+    Returns:
+        jax.Device | None: ``x.device`` when ``x`` is a single-device
+        ``jax.Array``, else None.
+    """
+    if isinstance(x, jax.Array):
+        dev = getattr(x, "device", None)
+        if isinstance(dev, jax.Device):
+            return dev
+    return None
+
+
+def to_tensor(
+    x: np.ndarray | jax.numpy.ndarray,
+    *,
+    device: typing.Any = None,
+) -> jax.numpy.ndarray:
     """Wrap an array as a JAX array.
 
     Args:
         x (np.ndarray | jax.Array, any shape): Data to wrap. A JAX array is
-            returned unchanged.
+            returned unchanged unless ``device`` moves it.
+        device (jax.Device | None): Optional target device.
 
     Returns:
-        jax.Array: Same shape and values as ``x``, on the default device.
+        jax.Array: Same shape and values as ``x``, on ``device`` (or the
+        default device).
 
     Example:
         >>> import numpy as np
@@ -24,12 +48,28 @@ def to_tensor(x) -> jax.numpy.ndarray:
         >>> a.shape
         (2, 2)
     """
-    if isinstance(x, jax.numpy.ndarray):
-        return x
-    return jax.numpy.asarray(x)
+    arr = x if isinstance(x, jax.Array) else jax.numpy.asarray(x)
+    if device is not None:
+        arr = jax.device_put(arr, device)
+    return arr
 
 
-def to_numpy(x: jax.numpy.ndarray) -> np.ndarray:
+def cast(x: np.ndarray | jax.numpy.ndarray, dtype):
+    """Cast a JAX array or NumPy array to ``dtype``.
+
+    Args:
+        x (jax.Array | np.ndarray): Input array.
+        dtype (str | dtype): Target dtype.
+
+    Returns:
+        jax.Array | np.ndarray: Cast array in the input's type.
+    """
+    if isinstance(x, np.ndarray):
+        return x.astype(dtype)
+    return to_tensor(x).astype(dtype)
+
+
+def to_numpy(x: np.ndarray | jax.numpy.ndarray) -> np.ndarray:
     """Copy a JAX array to the host as a NumPy array.
 
     Args:
@@ -63,7 +103,7 @@ def framework():
 
 
 def sample(
-    logits: jax.numpy.ndarray,
+    logits: np.ndarray | jax.numpy.ndarray,
     mask_token_id: typing.Optional[int] = None,
     temperature: float = 1.0,
     rng: typing.Union[np.random.Generator, int, None] = None,
@@ -105,11 +145,23 @@ def sample(
         >>> sampled.tolist()
         [[1, 1]]
     """
-    if temperature < 0.0:
-        raise ValueError(f"temperature must be >= 0, got {temperature}")
+    if not (math.isfinite(temperature) and temperature >= 0.0):
+        raise ValueError(
+            f"temperature must be finite and >= 0, got {temperature}"
+        )
     logits = to_tensor(logits).astype(jax.numpy.float32)
-    if mask_token_id is not None and mask_token_id < logits.shape[-1]:
-        logits = logits.at[..., mask_token_id].set(-jax.numpy.inf)
+    vocab = logits.shape[-1]
+    if mask_token_id is not None:
+        if mask_token_id < 0:
+            raise ValueError(
+                f"mask_token_id must be >= 0, got {mask_token_id}"
+            )
+        if mask_token_id < vocab:
+            if vocab == 1:
+                raise ValueError(
+                    "cannot block the only token in a size-1 vocabulary"
+                )
+            logits = logits.at[..., mask_token_id].set(-jax.numpy.inf)
 
     if temperature == 0.0:
         sampled = jax.numpy.argmax(logits, axis=-1)
@@ -120,7 +172,11 @@ def sample(
             0, 2**32, size=2, dtype=np.uint32
         )
         key = jax.random.fold_in(jax.random.key(int(low)), int(high))
-        sampled = jax.random.categorical(key, logits / temperature, axis=-1)
+        max_val = jax.numpy.max(logits, axis=-1, keepdims=True)
+        shift = jax.numpy.where(jax.numpy.isfinite(max_val), max_val, 0.0)
+        sampled = jax.random.categorical(
+            key, (logits - shift) / temperature, axis=-1
+        )
 
     probs = jax.nn.softmax(logits, axis=-1)
     probs = jax.numpy.take_along_axis(probs, sampled[..., None], axis=-1)
@@ -128,7 +184,8 @@ def sample(
 
 
 def token_probs(
-    logits: jax.numpy.ndarray, tokens: jax.numpy.ndarray
+    logits: np.ndarray | jax.numpy.ndarray,
+    tokens: np.ndarray | jax.numpy.ndarray,
 ) -> jax.numpy.ndarray:
     """Probability the model gives each given token, on the logits' device.
 
@@ -143,8 +200,8 @@ def token_probs(
 
     Returns:
         jax.Array of float32, shape (B, L): Softmax probability of each
-        token. Positions holding an id ``>= V``, such as a mask id the
-        output layer does not predict, get 0.
+        token. Positions holding an id outside ``[0, V)``, such as a mask id
+        the output layer does not predict, get 0.
 
     Example:
         >>> import jax.numpy as jnp
@@ -159,9 +216,10 @@ def token_probs(
     tokens = to_tensor(tokens).astype(jax.numpy.int32)
     vocab = logits.shape[-1]
     probs = jax.nn.softmax(logits, axis=-1)
-    safe = jax.numpy.minimum(tokens, vocab - 1)
+    valid = (tokens >= 0) & (tokens < vocab)
+    safe = jax.numpy.clip(tokens, 0, vocab - 1)
     picked = jax.numpy.take_along_axis(probs, safe[..., None], axis=-1)
-    return jax.numpy.where(tokens < vocab, picked[..., 0], 0.0)
+    return jax.numpy.where(valid, picked[..., 0], 0.0)
 
 
 def loss_sums(
@@ -169,8 +227,9 @@ def loss_sums(
     labels: jax.numpy.ndarray,
     weights: jax.numpy.ndarray,
     attention_mask: typing.Optional[jax.numpy.ndarray] = None,
+    special_tokens_mask: typing.Optional[jax.numpy.ndarray] = None,
 ) -> typing.Tuple[jax.numpy.ndarray, jax.numpy.ndarray]:
-    """Weighted loss and token count for `elbo_loss`, on the loss's device.
+    """Weighted loss and eligible-token count for `elbo_loss`, on the loss's device.
 
     Flattens every input and sums in float32, so a bfloat16 loss works as
     it comes. Safe to trace under ``jax.jit`` and ``jax.grad``.
@@ -183,16 +242,22 @@ def loss_sums(
         weights (jax.Array of float, shape (B*L,) or (B, L)): Each
             position's loss weight.
         attention_mask (jax.Array, shape (B*L,) or (B, L) | None): Nonzero
-            at real tokens; positions outside it take no loss and are not
-            counted. None counts every position.
+            at non-padding tokens; positions outside it take no loss and are
+            not counted. None treats every position as non-padding.
+        special_tokens_mask (jax.Array, shape (B*L,) or (B, L) | None):
+            Nonzero (1) at special tokens (BOS, EOS, PAD, etc.) and 0
+            everywhere else; special positions take no loss and are not
+            counted. None treats no position as special.
 
     Returns:
         tuple[jax.Array, jax.Array]: Two scalars: the weighted loss summed
-        over the labelled positions, and the number of real tokens.
+        over the eligible labelled positions, and the number of eligible
+        tokens.
 
     Raises:
-        ValueError: If ``token_loss`` does not hold one loss per position,
-            such as a ``reduction="mean"`` scalar.
+        ValueError: If ``token_loss``, ``weights``, ``attention_mask``, or
+            ``special_tokens_mask`` does not match the number of positions in
+            ``labels``.
 
     Example:
         >>> import jax.numpy as jnp
@@ -202,21 +267,44 @@ def loss_sums(
         >>> [s.item() for s in loss_sums(loss, labels, weights)]
         [9.0, 4]
     """
-    loss = token_loss.reshape(-1).astype(jax.numpy.float32)
-    labels = labels.reshape(-1)
+    loss = to_tensor(token_loss).reshape(-1).astype(jax.numpy.float32)
+    labels = to_tensor(labels).reshape(-1)
     if loss.shape != labels.shape:
         raise ValueError(
             "token_loss must hold one loss per position; use reduction='none'"
         )
-    weights = weights.reshape(-1).astype(jax.numpy.float32)
+    weights = to_tensor(weights).reshape(-1).astype(jax.numpy.float32)
+    if weights.shape != loss.shape:
+        raise ValueError(
+            f"weights must hold one weight per position ({loss.shape[0]}), "
+            f"got {weights.shape[0]}"
+        )
     selected = labels != -100
-    if attention_mask is None:
+    eligible: typing.Optional[jax.numpy.ndarray] = None
+    if attention_mask is not None:
+        real = to_tensor(attention_mask).reshape(-1).astype(bool)
+        if real.shape != loss.shape:
+            raise ValueError(
+                f"attention_mask must hold one entry per position "
+                f"({loss.shape[0]}), got {real.shape[0]}"
+            )
+        eligible = real
+    if special_tokens_mask is not None:
+        non_special = ~to_tensor(special_tokens_mask).reshape(-1).astype(bool)
+        if non_special.shape != loss.shape:
+            raise ValueError(
+                f"special_tokens_mask must hold one entry per position "
+                f"({loss.shape[0]}), got {non_special.shape[0]}"
+            )
+        eligible = non_special if eligible is None else (eligible & non_special)
+    if eligible is None:
         tokens = jax.numpy.asarray(loss.size)
     else:
-        real = attention_mask.reshape(-1).astype(bool)
-        selected = selected & real
-        tokens = real.sum()
-    return (jax.numpy.where(selected, loss, 0.0) * weights).sum(), tokens
+        selected = selected & eligible
+        tokens = eligible.sum()
+    safe_loss = jax.numpy.where(selected, loss, 0.0)
+    safe_weights = jax.numpy.where(selected, weights, 0.0)
+    return (safe_loss * safe_weights).sum(), tokens
 
 
-ArrayLike: typing.TypeAlias = jax.numpy.ndarray
+ArrayLike = jax.numpy.ndarray
