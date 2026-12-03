@@ -11,9 +11,9 @@ fails at runtime.
 The docstrings below mirror the ``R"doc"`` strings in packing.cpp (what
 ``help()`` shows at runtime); change both together.
 
-The four packers raise ``ValueError`` (from C++ ``std::invalid_argument``)
-on inputs they cannot pack: a ``tolerance`` below 1, or any length below 1
-or greater than ``max_length``.
+The three packers raise ``ValueError`` (from C++ ``std::invalid_argument``)
+on inputs they cannot pack: a ``max_length`` or ``tolerance`` below 1, any
+length below 1 or greater than ``max_length``, or any histogram count below 1.
 """
 
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
@@ -126,42 +126,22 @@ def pack_histogram(
     """Pack a histogram of sequence lengths into bins.
 
     Worst-fit-decreasing over lengths rather than individual sequences, so the
-    result is a reusable blueprint of bin layouts.
+    result is a reusable blueprint of bin layouts. The layouts are exactly the
+    ones ``pack_worst_fit`` (``tolerance=1``, no seed) gives for the same
+    lengths listed once per sequence; which index fills which slot is left to
+    ``stream_packed_bins``.
+
+    Cost grows with the number of bins, as for per-item worst fit, not with
+    the number of distinct lengths: every bin is tracked, and a length that
+    fits an existing bin is placed there one sequence at a time. Only opening
+    new bins is batched, which makes it several times faster than
+    ``pack_worst_fit`` on the same data. Counts from ``group_by_size`` are
+    bounded by the dataset size; a direct call with very large counts
+    allocates one entry per bin.
 
     Args:
         counts (Mapping[int, int]): Length to how many sequences have it; each
-            length from 1 to ``max_length``.
-        max_length (int): Bin capacity in tokens.
-
-    Returns:
-        dict[tuple[int, ...], int]: Bin layout (the lengths sharing a bin,
-        longest first) to how many bins use it, in sorted key order.
-
-    Raises:
-        ValueError: if any length is below 1 or exceeds ``max_length``.
-
-    Example:
-        >>> pack_histogram({7: 1, 6: 1, 5: 1, 4: 1, 3: 1, 2: 1}, max_length=10)
-        {(5, 4): 1, (6, 3): 1, (7, 2): 1}
-    """
-    ...
-
-
-def pack_histogram_batched(
-    counts: Mapping[int, int],
-    max_length: int,
-) -> Dict[Tuple[int, ...], int]:
-    """Batched worst-fit-decreasing packing of a length histogram.
-
-    Same inputs and output as pack_histogram, but fills a whole run of equal-length
-    items per heap operation instead of one at a time, which is faster when many
-    items fit per bin. Bin count matches pack_histogram closely on typical length
-    distributions (adversarial inputs can produce a larger gap); its templates tend
-    to group more identical lengths per bin.
-
-    Args:
-        counts (Mapping[int, int]): Length to how many sequences have it; each
-            length from 1 to ``max_length`` and each count ``>= 0``.
+            length from 1 to ``max_length`` and each count ``>= 1``.
         max_length (int): Bin capacity in tokens, ``>= 1``.
 
     Returns:
@@ -169,11 +149,16 @@ def pack_histogram_batched(
         longest first) to how many bins use it, in sorted key order.
 
     Raises:
+        TypeError: if ``counts`` is not a mapping, or ``max_length``, a length,
+            or a count is not an integer that fits in 64 bits. Bools are not
+            refused: nanobind converts them like the ints ``0`` and ``1``.
         ValueError: if ``max_length`` is below 1, any length is below 1 or
-            exceeds ``max_length``, or any count is negative.
+            exceeds ``max_length``, or any count is below 1. Lengths are
+            checked longest first, so the same input reports the same error
+            on every platform whatever order its dict was built in.
 
     Example:
-        >>> pack_histogram_batched({2: 10, 3: 4}, max_length=8)
-        {(2, 2, 2, 2): 2, (3, 3, 2): 2}
+        >>> pack_histogram({7: 1, 6: 1, 5: 1, 4: 1, 3: 1, 2: 1}, max_length=10)
+        {(5, 4): 1, (6, 3): 1, (7, 2): 1}
     """
     ...

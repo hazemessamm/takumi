@@ -18,18 +18,18 @@
 #include <optional>
 #include <stdexcept>
 #include <string>   // std::to_string — pulled in transitively by libstdc++/libc++, but not by MSVC
+#include <unordered_map>
 #include <vector>
 #include <random>
 #include <numeric>
 #include <tuple>
 #include <utility>
 #include <map>
-#include <ranges>
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>  // enables std::optional <-> None|value casts
 #include <nanobind/stl/vector.h>    // enables automatic std::vector <-> list casts
-#include <nanobind/stl/unordered_map.h>  // enables automatic std::unordered_map <-> dict casts
+#include <nanobind/stl/unordered_map.h>  // enables automatic dict -> std::unordered_map casts
 #include <nanobind/stl/map.h>  // enables automatic std::map -> dict casts (sorted keys)
 #include <nanobind/stl/tuple.h>  // enables automatic std::tuple <-> tuple casts
 
@@ -39,13 +39,13 @@ namespace nb = nanobind;
 namespace {
 
 // Reject a length no packer can place; every packer calls this before it
-// opens a bin, so all four share one contract. Below 1 it is not a sequence:
+// opens a bin, so all three share one contract. Below 1 it is not a sequence:
 // the packers would file it into bins as free (or negative) space, and
-// pack_histogram_batched divides by it — integer division by zero is
-// undefined behaviour, an endless loop on arm64 and SIGFPE on x86-64. Above
-// max_length it cannot fit a bin even on its own, and the packers would open
-// a bin with negative remaining capacity. `index` names the offending position
-// when the caller has one (the histogram packers only have the length).
+// pack_histogram divides by it when opening new bins — integer division by
+// zero is undefined behaviour, an endless loop on arm64 and SIGFPE on x86-64.
+// Above max_length it cannot fit a bin even on its own, and the packers would
+// open a bin with negative remaining capacity. `index` names the offending
+// position when the caller has one (pack_histogram only has the length).
 // std::invalid_argument surfaces in Python as ValueError.
 void require_positive_capacity(std::int64_t max_length) {
     if (max_length < 1) {
@@ -289,8 +289,8 @@ std::vector<std::vector<std::int64_t>> pack_worst_fit(
 
     // Collapse a list of per-bin length compositions into a Python dict mapping
     // each distinct composition (as a tuple of lengths) to the number of bins
-    // that share it -- the {template: count} shape both histogram packers
-    // return. Routing through std::map gives the keys a stable, sorted order.
+    // that share it -- the {template: count} shape pack_histogram returns.
+    // Routing through std::map gives the keys a stable, sorted order.
     nb::dict templates_from_compositions(
         const std::vector<std::vector<std::int64_t>>& bin_compositions) {
         std::map<std::vector<std::int64_t>, std::int64_t> grouped_results;
@@ -320,122 +320,63 @@ std::vector<std::vector<std::int64_t>> pack_worst_fit(
         std::int64_t max_length) {
 
             require_positive_capacity(max_length);
-            for (const auto& [length, count] : counts) {
+
+            // (length, count) pairs, longest first: the order WFD places them
+            // in, and the order they are validated in. The hash map iterates
+            // in the dict's insertion order, which also differs between
+            // standard libraries, so validating in sorted order keeps the
+            // error reported for an input with several bad entries the same
+            // on every platform.
+            std::vector<std::pair<std::int64_t, std::int64_t>> entries(
+                counts.begin(), counts.end());
+            std::sort(entries.begin(), entries.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+
+            for (const auto& [length, count] : entries) {
                 require_packable(length, max_length);
-                if (count < 0) {
+                if (count < 1) {
                     throw std::invalid_argument(
                         "Count for length " + std::to_string(length) +
-                        " must be >= 0, got " + std::to_string(count));
+                        " must be >= 1, got " + std::to_string(count));
                 }
             }
 
             std::vector<std::pair<std::int64_t, std::size_t>> heap;
             std::vector<std::vector<std::int64_t>> bin_compositions;
 
-            auto lengths = counts | std::views::keys | std::ranges::to<std::vector<std::int64_t>>();
+            for (const auto& [length, count] : entries) {
+                std::int64_t remaining_count = count;
 
-            std::sort(lengths.begin(), lengths.end(), std::greater<std::int64_t>());
+                // Phase 1: exact per-item WFD while an existing bin still has
+                // room. Places one item at a time into the loosest bin so
+                // equal-length items spread evenly across open bins.
+                while (remaining_count > 0 && !heap.empty() && heap.front().first >= length) {
+                    std::pop_heap(heap.begin(), heap.end());
+                    auto [remaining_capacity, bin_idx] = heap.back();
+                    heap.pop_back();
+                    bin_compositions[bin_idx].push_back(length);
+                    heap.emplace_back(remaining_capacity - length, bin_idx);
+                    std::push_heap(heap.begin(), heap.end());
+                    --remaining_count;
+                }
 
-
-            for (const auto& length : lengths) {
-                for (std::int64_t i = 0; i < counts.at(length); ++i) {
-                    if (!heap.empty() && heap.front().first >= length) {
-                        auto [remaining_capacity, bin_idx] = heap.front();
-                        std::pop_heap(heap.begin(), heap.end());
-                        heap.pop_back();
-                        bin_compositions[bin_idx].push_back(length);
-                        auto new_remaining_capacity = remaining_capacity - length;
-                        heap.emplace_back(new_remaining_capacity, bin_idx);
-                        std::push_heap(heap.begin(), heap.end());
-                    }
-                    else {
-                        std::size_t bin_idx = bin_compositions.size();
-                        bin_compositions.push_back({length});
-                        heap.emplace_back(max_length - length, bin_idx);
-                        std::push_heap(heap.begin(), heap.end());
-                    }
+                // Phase 2: no existing bin has room (< length). Any newly
+                // opened bin is strictly looser than every other bin until
+                // filled down to < length, so exact WFD places up to
+                // (max_length / length) copies into each new bin before
+                // opening the next — bit-for-bit identical to per-item WFD.
+                const std::int64_t items_per_new_bin = max_length / length;
+                while (remaining_count > 0) {
+                    const std::int64_t k = std::min(remaining_count, items_per_new_bin);
+                    const std::size_t bin_idx = bin_compositions.size();
+                    bin_compositions.emplace_back(static_cast<std::size_t>(k), length);
+                    heap.emplace_back(max_length - k * length, bin_idx);
+                    std::push_heap(heap.begin(), heap.end());
+                    remaining_count -= k;
                 }
             }
 
             return templates_from_compositions(bin_compositions);
-    }
-
-
-    // Batched worst-fit-decreasing packing on a length histogram.
-    //
-    // Same inputs and output shape as pack_histogram, but instead of placing
-    // sequences one at a time it processes a whole run of equal-length items per
-    // heap step: for each distinct length (descending) it max-fills the loosest
-    // bins first (phase 1), then opens new max-filled bins for whatever is left
-    // (phase 2). Collapsing equal-length runs into single operations makes it
-    // faster than pack_histogram by a factor that grows with how many items fit
-    // per bin.
-    //
-    // NOTE on fidelity: this differs from the per-item pack_histogram in two
-    // deliberate ways, matching the original seqpack batched packer.
-    //   (1) It max-fills one bin before moving on, rather than spreading
-    //       equal-length items across bins one at a time. Bin count matches
-    //       pack_histogram closely on typical length distributions, though
-    //       adversarial inputs (where spreading leaves room for a later length
-    //       and max-filling fragments it) can produce a larger gap; the
-    //       templates tend to group more identical lengths into the same bin.
-    //   (2) Like the other heap packers here, ties on remaining capacity break
-    //       toward the LARGER bin_idx (std::push_heap) rather than the smaller
-    //       one (Python heapq). Quality-equivalent, not assignment-identical.
-    nb::dict pack_histogram_batched(
-        const std::unordered_map<std::int64_t, std::int64_t>& counts,
-        std::int64_t max_length) {
-
-        require_positive_capacity(max_length);
-        for (const auto& [length, count] : counts) {
-            require_packable(length, max_length);
-            if (count < 0) {
-                throw std::invalid_argument(
-                    "Count for length " + std::to_string(length) +
-                    " must be >= 0, got " + std::to_string(count));
-            }
-        }
-
-        std::vector<std::pair<std::int64_t, std::size_t>> heap;  // max-heap on (remaining_capacity, bin_idx)
-        std::vector<std::vector<std::int64_t>> bin_compositions;
-
-        auto lengths = counts | std::views::keys | std::ranges::to<std::vector<std::int64_t>>();
-        std::sort(lengths.begin(), lengths.end(), std::greater<std::int64_t>());
-
-        for (const auto& length : lengths) {
-            std::int64_t remaining_count = counts.at(length);
-
-            // Phase 1: max-fill existing bins, loosest (worst-fit) first. The
-            // while-guard stops once no open bin can hold even one more item of
-            // this length, since each popped bin is filled down to < length.
-            while (remaining_count > 0 && !heap.empty() && heap.front().first >= length) {
-                std::pop_heap(heap.begin(), heap.end());
-                auto [bin_remaining, bin_idx] = heap.back();
-                heap.pop_back();
-
-                std::int64_t k = std::min(remaining_count, bin_remaining / length);
-                bin_compositions[bin_idx].insert(
-                    bin_compositions[bin_idx].end(), static_cast<std::size_t>(k), length);
-                bin_remaining -= k * length;
-
-                heap.emplace_back(bin_remaining, bin_idx);
-                std::push_heap(heap.begin(), heap.end());
-                remaining_count -= k;
-            }
-
-            // Phase 2: open new bins for the remainder, each max-filled.
-            std::int64_t items_per_new_bin = max_length / length;
-            while (remaining_count > 0) {
-                std::int64_t k = std::min(remaining_count, items_per_new_bin);
-                std::size_t bin_idx = bin_compositions.size();
-                bin_compositions.emplace_back(static_cast<std::size_t>(k), length);
-                heap.emplace_back(max_length - k * length, bin_idx);
-                std::push_heap(heap.begin(), heap.end());
-                remaining_count -= k;
-            }
-        }
-
-        return templates_from_compositions(bin_compositions);
     }
 
 }  // namespace
@@ -538,42 +479,27 @@ Example:
     m.def("pack_histogram", &pack_histogram,
           nb::arg("counts"),
           nb::arg("max_length"),
+          // Spell out the return type; nanobind only sees an untyped nb::dict.
+          nb::sig("def pack_histogram(counts: collections.abc.Mapping[int, int], "
+                  "max_length: int) -> dict[tuple[int, ...], int]"),
           R"doc(Pack a histogram of sequence lengths into bins.
 
 Worst-fit-decreasing over lengths rather than individual sequences, so the
-result is a reusable blueprint of bin layouts.
+result is a reusable blueprint of bin layouts. The layouts are exactly the
+ones ``pack_worst_fit`` (``tolerance=1``, no seed) gives for the same
+lengths listed once per sequence; which index fills which slot is left to
+``stream_packed_bins``.
+
+Cost grows with the number of bins, as for per-item worst fit, not with the
+number of distinct lengths: every bin is tracked, and a length that fits an
+existing bin is placed there one sequence at a time. Only opening new bins
+is batched, which makes it several times faster than ``pack_worst_fit`` on
+the same data. Counts from ``group_by_size`` are bounded by the dataset
+size; a direct call with very large counts allocates one entry per bin.
 
 Args:
     counts (Mapping[int, int]): Length to how many sequences have it; each
-        length from 1 to ``max_length``.
-    max_length (int): Bin capacity in tokens.
-
-Returns:
-    dict[tuple[int, ...], int]: Bin layout (the lengths sharing a bin,
-    longest first) to how many bins use it, in sorted key order.
-
-Raises:
-    ValueError: if any length is below 1 or exceeds ``max_length``.
-
-Example:
-    >>> pack_histogram({7: 1, 6: 1, 5: 1, 4: 1, 3: 1, 2: 1}, max_length=10)
-    {(5, 4): 1, (6, 3): 1, (7, 2): 1}
-)doc");
-
-    m.def("pack_histogram_batched", &pack_histogram_batched,
-          nb::arg("counts"),
-          nb::arg("max_length"),
-          R"doc(Batched worst-fit-decreasing packing of a length histogram.
-
-Same inputs and output as pack_histogram, but fills a whole run of equal-length
-items per heap operation instead of one at a time, which is faster when many
-items fit per bin. Bin count matches pack_histogram closely on typical length
-distributions (adversarial inputs can produce a larger gap); its templates tend
-to group more identical lengths per bin.
-
-Args:
-    counts (Mapping[int, int]): Length to how many sequences have it; each
-        length from 1 to ``max_length`` and each count ``>= 0``.
+        length from 1 to ``max_length`` and each count ``>= 1``.
     max_length (int): Bin capacity in tokens, ``>= 1``.
 
 Returns:
@@ -581,11 +507,16 @@ Returns:
     longest first) to how many bins use it, in sorted key order.
 
 Raises:
+    TypeError: if ``counts`` is not a mapping, or ``max_length``, a length, or
+        a count is not an integer that fits in 64 bits. Bools are not refused:
+        nanobind converts them like the ints ``0`` and ``1``.
     ValueError: if ``max_length`` is below 1, any length is below 1 or exceeds
-        ``max_length``, or any count is negative.
+        ``max_length``, or any count is below 1. Lengths are checked longest
+        first, so the same input reports the same error on every platform
+        whatever order its dict was built in.
 
 Example:
-    >>> pack_histogram_batched({2: 10, 3: 4}, max_length=8)
-    {(2, 2, 2, 2): 2, (3, 3, 2): 2}
+    >>> pack_histogram({7: 1, 6: 1, 5: 1, 4: 1, 3: 1, 2: 1}, max_length=10)
+    {(5, 4): 1, (6, 3): 1, (7, 2): 1}
 )doc");
 }

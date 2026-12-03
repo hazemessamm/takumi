@@ -35,18 +35,6 @@ jobs:
           python-version: ${{ matrix.python }}
           cache: pip
 
-      # src/packing/packing.cpp uses std::ranges::to (C++23, P1206R7), which
-      # landed in libstdc++ 14 — and ubuntu-latest still defaults to g++-13.
-      # If you ever drop those two calls for a plain loop, the project falls
-      # back to C++20 and this step can go away.
-      - name: Select GCC 14
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y g++-14
-          echo "CC=gcc-14" >> "$GITHUB_ENV"
-          echo "CXX=g++-14" >> "$GITHUB_ENV"
-
       - name: Install build tooling
         run: python -m pip install nanobind scikit-build-core cmake ninja numpy pytest
 
@@ -86,14 +74,6 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           cache: pip
-
-      - name: Select GCC 14
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y g++-14
-          echo "CC=gcc-14" >> "$GITHUB_ENV"
-          echo "CXX=g++-14" >> "$GITHUB_ENV"
 
       - name: Install build tooling
         run: python -m pip install nanobind scikit-build-core cmake ninja numpy pytest
@@ -137,13 +117,6 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-
-      - name: Select GCC 14
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y g++-14
-          echo "CC=gcc-14" >> "$GITHUB_ENV"
-          echo "CXX=g++-14" >> "$GITHUB_ENV"
 
       - name: Build sdist and wheel
         run: |

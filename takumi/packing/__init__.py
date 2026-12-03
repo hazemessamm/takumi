@@ -7,13 +7,14 @@ that are I/O- or numpy-bound (stats, streaming) stay here in Python. This
 
 ``pack(lengths, max_length, algorithm=...)`` is the main entry point; the raw
 per-algorithm functions remain available for callers that want them directly.
+They are the C++ packers as is, without the argument checks ``pack`` adds, so
+prefer ``pack``.
 """
 
 from takumi.packing._core import pack_first_fit
 from takumi.packing._core import pack_worst_fit
 from takumi.packing._core import group_by_size
 from takumi.packing._core import pack_histogram
-from takumi.packing._core import pack_histogram_batched
 from takumi.packing.packing_report import PackingReport
 from takumi.packing.stream import stream_packed_bins
 from takumi.packing.packing import Bins
@@ -29,6 +30,5 @@ __all__ = [
     "pack_worst_fit",
     "group_by_size",
     "pack_histogram",
-    "pack_histogram_batched",
     "stream_packed_bins",
 ]

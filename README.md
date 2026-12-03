@@ -27,9 +27,9 @@ bins = pack(lengths, max_length=10, algorithm="worst_fit", tolerance=2, seed=42)
 
 ### Histogram packing (reusable blueprint)
 
-`histogram` / `histogram_batched` return a `PackingPlan`: a `{layout: count}`
-blueprint plus per-length index pools. Each epoch you draw different concrete
-bins from the same blueprint.
+`histogram` returns a `PackingPlan`: a `{layout: count}` blueprint plus
+per-length index pools. Each epoch you draw different concrete bins from the
+same blueprint.
 
 ```python
 from takumi.packing import pack
@@ -68,7 +68,7 @@ The raw packers behind `pack` are importable directly:
 ```python
 from takumi.packing import (
     pack_first_fit, pack_worst_fit,
-    group_by_size, pack_histogram, pack_histogram_batched,
+    group_by_size, pack_histogram,
     stream_packed_bins,
 )
 
@@ -330,7 +330,7 @@ sampler.load_state_dict(checkpoint["curriculum"])
 ## The C++ part
 
 The performance-critical packers (`pack_first_fit`, `pack_worst_fit`,
-`group_by_size`, `pack_histogram`, `pack_histogram_batched`) are written in C++
+`group_by_size`, `pack_histogram`) are written in C++
 ([src/packing/packing.cpp](src/packing/packing.cpp)) and exposed to Python with
 [nanobind](https://nanobind.readthedocs.io/) as the compiled module
 `takumi.packing._core`. Everything numpy- or I/O-bound (streaming, reports,

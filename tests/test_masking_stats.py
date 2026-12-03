@@ -30,7 +30,6 @@ except ModuleNotFoundError:  # pragma: no cover
         "pack_worst_fit",
         "group_by_size",
         "pack_histogram",
-        "pack_histogram_batched",
     ):
         setattr(_core, _name, lambda *a, **k: None)
     sys.modules["takumi.packing._core"] = _core

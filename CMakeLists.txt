@@ -1,7 +1,9 @@
 cmake_minimum_required(VERSION 3.26)
 project(takumi LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 23)
+# C++17 is nanobind's minimum and all packing.cpp needs, so any stock
+# compiler on the CI runners builds it (no pinned GCC).
+set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # --- Locate Python and nanobind ------------------------------------------

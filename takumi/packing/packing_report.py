@@ -8,7 +8,7 @@ of metrics, so results from the two paths are directly comparable.
 """
 
 from dataclasses import dataclass
-from typing import List, Mapping, Tuple
+from typing import List, Mapping, Sequence, Tuple
 
 import numpy as np
 
@@ -16,6 +16,18 @@ BinLayout = Tuple[int, ...]
 
 # Fullness percentiles reported by every PackingReport.
 _PERCENTILES = (50, 90, 99)
+
+
+def _validate_max_length(max_length: int) -> int:
+    """Validate that ``max_length`` is an integer >= 1."""
+    if isinstance(max_length, bool) or not isinstance(max_length, int):
+        raise TypeError(
+            f"max_length must be an int, got {type(max_length).__name__}"
+        )
+    value = int(max_length)
+    if value < 1:
+        raise ValueError(f"max_length must be >= 1, got {value}")
+    return value
 
 
 @dataclass(repr=False)
@@ -61,36 +73,77 @@ class PackingReport:
     @classmethod
     def from_bins(
         cls,
-        bins: List[List[int]],
-        lengths: List[int],
+        bins: Sequence[Sequence[int]],
+        lengths: Sequence[int],
         max_length: int,
     ) -> "PackingReport":
         """Summarize a ``list[list[int]]`` packing (``pack_first_fit`` /
         ``pack_worst_fit``), where each bin lists indices into ``lengths``.
 
         Args:
-            bins (list[list[int]]): Bins of indices into ``lengths``.
-            lengths (list[int], length N): Sequence lengths.
-            max_length (int): Bin capacity in tokens.
+            bins (Sequence[Sequence[int]]): Bins of indices into ``lengths``.
+            lengths (Sequence[int], length N): Sequence lengths.
+            max_length (int): Bin capacity in tokens, ``>= 1``.
 
         Returns:
             PackingReport: The packing's statistics.
+
+        Raises:
+            TypeError: If ``max_length`` or any bin index is not an integer.
+            IndexError: If any bin index is negative or out of range for
+                ``lengths``.
+            ValueError: If ``max_length`` is below 1, any indexed length is
+                not an integer or is negative, or any bin's token sum exceeds
+                ``max_length``.
 
         Example:
             >>> report = PackingReport.from_bins([[0, 1], [2]], [6, 4, 5], 10)
             >>> report.n_bins, report.total_tokens, report.bin_fullness_p50
             (2, 15, 0.5)
         """
-        lengths_arr = np.asarray(lengths, dtype=np.int64)
-        bin_sums = np.fromiter(
-            (int(lengths_arr[bin_].sum()) for bin_ in bins),
-            dtype=np.int64,
-            count=len(bins),
-        )
+        max_len = _validate_max_length(max_length)
+        n_lengths = len(lengths)
+
+        bin_sums_list: List[int] = []
+        n_sequences = 0
+        for b_idx, bin_ in enumerate(bins):
+            bin_sum = 0
+            bin_len = 0
+            for idx in bin_:
+                # type() rather than isinstance(): a bool is an int subclass.
+                if type(idx) is not int:
+                    raise TypeError(
+                        f"bin {b_idx} contains non-integer index {idx!r}"
+                    )
+                if idx < 0 or idx >= n_lengths:
+                    raise IndexError(
+                        f"bin {b_idx} contains out-of-range index {idx} "
+                        f"for lengths of size {n_lengths}"
+                    )
+                seq_len = lengths[idx]
+                if type(seq_len) is not int:
+                    raise ValueError(
+                        f"length at index {idx} must be an integer, "
+                        f"got {seq_len!r}"
+                    )
+                if seq_len < 0:
+                    raise ValueError(
+                        f"length {seq_len} at index {idx} must be >= 0"
+                    )
+                bin_sum += seq_len
+                bin_len += 1
+            if bin_sum > max_len:
+                raise ValueError(
+                    f"bin {b_idx} has token sum {bin_sum}, "
+                    f"exceeding max_length {max_len}"
+                )
+            bin_sums_list.append(bin_sum)
+            n_sequences += bin_len
+
+        bin_sums = np.array(bin_sums_list, dtype=np.int64)
         # Every bin is a distinct entry, so each carries weight one.
-        multiplicity = np.ones(len(bins), dtype=np.int64)
-        n_sequences = sum(len(bin_) for bin_ in bins)
-        return cls._reduce(bin_sums, multiplicity, n_sequences, max_length)
+        multiplicity = np.ones(len(bin_sums_list), dtype=np.int64)
+        return cls._reduce(bin_sums, multiplicity, n_sequences, max_len)
 
     @classmethod
     def from_templates(
@@ -104,32 +157,77 @@ class PackingReport:
         Args:
             templates (Mapping[tuple[int, ...], int]): Bin layout to bin
                 count.
-            max_length (int): Bin capacity in tokens.
+            max_length (int): Bin capacity in tokens, ``>= 1``.
 
         Returns:
             PackingReport: The packing's statistics, computed without
             expanding to one entry per bin.
+
+        Raises:
+            TypeError: If ``max_length`` is not an integer.
+            ValueError: If ``max_length`` is below 1, any template count is
+                not a positive integer, a template is not a non-empty
+                sequence of positive integers, or any template's token sum
+                exceeds ``max_length``.
 
         Example:
             >>> report = PackingReport.from_templates({(6, 4): 3, (5,): 1}, 10)
             >>> report.n_bins, report.n_sequences, report.efficiency
             (4, 7, 0.875)
         """
-        items = list(templates.items())
-        bin_sums = np.fromiter(
-            (sum(template) for template, _ in items),
-            dtype=np.int64,
-            count=len(items),
-        )
-        multiplicity = np.fromiter(
-            (count for _, count in items),
-            dtype=np.int64,
-            count=len(items),
-        )
-        if (multiplicity < 0).any():
-            raise ValueError("template counts must be >= 0")
-        n_sequences = sum(len(template) * count for template, count in items)
-        return cls._reduce(bin_sums, multiplicity, n_sequences, max_length)
+        max_len = _validate_max_length(max_length)
+        bin_sums_list: List[int] = []
+        mult_list: List[int] = []
+        n_sequences = 0
+        for template, count in templates.items():
+            if isinstance(count, bool) or not isinstance(count, int):
+                raise ValueError(
+                    f"template count for {template} must be an integer, "
+                    f"got {type(count).__name__}"
+                )
+            count_int = int(count)
+            # Every listed template fills at least one bin; see PackingPlan.
+            if count_int < 1:
+                raise ValueError(
+                    f"template counts must be >= 1, got {count_int} for {template}"
+                )
+            if isinstance(template, (str, bytes)) or not isinstance(
+                template, Sequence
+            ):
+                raise ValueError(
+                    f"template layout must be a sequence of positive integers, "
+                    f"got {type(template).__name__}"
+                )
+            if not template:
+                raise ValueError(
+                    "template layout must contain at least one sequence length"
+                )
+            bin_sum = 0
+            for length in template:
+                if isinstance(length, bool) or not isinstance(length, int):
+                    raise ValueError(
+                        f"template {template} contains non-integer length "
+                        f"{length!r}"
+                    )
+                length_int = int(length)
+                if length_int < 1:
+                    raise ValueError(
+                        f"template {template} contains length {length_int}, "
+                        f"must be at least 1"
+                    )
+                bin_sum += length_int
+            if bin_sum > max_len:
+                raise ValueError(
+                    f"template {template} has token sum {bin_sum}, "
+                    f"exceeding max_length {max_len}"
+                )
+            bin_sums_list.append(bin_sum)
+            mult_list.append(count_int)
+            n_sequences += len(template) * count_int
+
+        bin_sums = np.array(bin_sums_list, dtype=np.int64)
+        multiplicity = np.array(mult_list, dtype=np.int64)
+        return cls._reduce(bin_sums, multiplicity, n_sequences, max_len)
 
     @classmethod
     def _reduce(
@@ -148,7 +246,7 @@ class PackingReport:
             multiplicity (np.ndarray of int, shape (K,)): How many bins have
                 each sum.
             n_sequences (int): Total sequences across all bins.
-            max_length (int): Bin capacity in tokens.
+            max_length (int): Bin capacity in tokens, ``>= 1``.
 
         Returns:
             PackingReport: The assembled statistics.
@@ -159,12 +257,13 @@ class PackingReport:
             >>> report.total_capacity, report.padding_tokens
             (40, 5)
         """
+        max_len = _validate_max_length(max_length)
         n_bins = int(multiplicity.sum())
         total_tokens = int((bin_sums * multiplicity).sum())
-        total_capacity = n_bins * max_length
+        total_capacity = n_bins * max_len
         used = (total_tokens / total_capacity) if total_capacity else 0.0
 
-        p50, p90, p99 = _fullness_percentiles(bin_sums, multiplicity, max_length)
+        p50, p90, p99 = _fullness_percentiles(bin_sums, multiplicity, max_len)
 
         return cls(
             n_bins=n_bins,
@@ -177,7 +276,7 @@ class PackingReport:
             bin_fullness_p50=p50,
             bin_fullness_p90=p90,
             bin_fullness_p99=p99,
-            max_length=max_length,
+            max_length=max_len,
         )
 
     def __repr__(self) -> str:
@@ -244,7 +343,7 @@ def _fullness_percentiles(
     if total <= 0:
         return (0.0, 0.0, 0.0)
 
-    ranks = np.ceil(np.array(_PERCENTILES) / 100.0 * total)
+    ranks = [(p * total + 99) // 100 for p in _PERCENTILES]
     picks = np.searchsorted(cumulative, ranks, side="left")
     picks = np.clip(picks, 0, sorted_sums.size - 1)
 

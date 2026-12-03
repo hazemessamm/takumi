@@ -23,17 +23,47 @@ structure with any reference packer's epoch materializer.
 
 from __future__ import annotations
 
-from typing import Iterator, List, Mapping, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
 BinLayout = Tuple[int, ...]
 
 
+def _make_rng(seed: Optional[int]) -> np.random.Generator:
+    """Build the epoch's random generator, rejecting a bad seed right away.
+
+    `np.random.default_rng` takes ``True`` as the seed ``1``; a bool seed is
+    almost always a mistake, such as passing a shuffle flag, so it is
+    refused here. Other bad seeds fail inside ``default_rng`` itself.
+
+    Args:
+        seed (int | None): A non-negative seed, or None for fresh entropy.
+
+    Returns:
+        np.random.Generator: The generator for one epoch's draws.
+
+    Raises:
+        TypeError: If ``seed`` is a bool or not an integer.
+        ValueError: If ``seed`` is negative.
+
+    Example:
+        >>> type(_make_rng(0)).__name__
+        'Generator'
+        >>> _make_rng(True)
+        Traceback (most recent call last):
+        ...
+        TypeError: seed must be an int or None, got bool
+    """
+    if isinstance(seed, bool):
+        raise TypeError("seed must be an int or None, got bool")
+    return np.random.default_rng(seed)
+
+
 def stream_packed_bins(
     templates: Mapping[BinLayout, int],
     index_pools: Mapping[int, Sequence[int]],
-    seed: int | None = None,
+    seed: Optional[int] = None,
     interleave: bool = False,
 ) -> Iterator[List[int]]:
     """Yield one concrete bin at a time for a single epoch of a blueprint.
@@ -58,10 +88,15 @@ def stream_packed_bins(
         lazily as the iterator is consumed.
 
     Raises:
-        ValueError: When called, before any bin is produced: if any template
-            count is negative, if templates and index pools disagree on how
-            many sequences of each length exist, or if a dataset index
-            appears more than once across the pools.
+        TypeError: When called, if ``seed`` is a bool or not an integer.
+        ValueError: When called, before any bin is produced: if ``seed`` is
+            negative, if any template count is not a positive integer (a
+            layout no bin uses cannot come from packing a dataset), if a
+            layout is empty or contains a non-positive length, if
+            templates and index pools disagree on how many sequences of each
+            length exist, if any pool is empty or not a 1D sequence of
+            non-negative integers, or if a dataset index appears more than
+            once across the pools.
 
     Example:
         >>> bins = stream_packed_bins(
@@ -72,10 +107,224 @@ def stream_packed_bins(
         >>> list(bins)
         [[2, 3], [0, 1]]
     """
-    # Checked here rather than in the generator, whose body would only run
-    # on the first next(): a bad blueprint fails at the call.
-    _check_blueprint(templates, index_pools)
-    return _stream_bins(templates, index_pools, seed, interleave)
+    # Validated and snapshotted here rather than in the generator, whose body
+    # would only run on the first next(): a bad blueprint fails at the call,
+    # and later edits to the caller's dicts cannot corrupt an active stream.
+    clean_templates, sorted_pools = _prepare_blueprint(templates, index_pools)
+    rng = _make_rng(seed)
+    return _stream_bins(
+        clean_templates, sorted_pools, rng, interleave, _already_sorted=True
+    )
+
+
+def _validate_pool(length: int, pool: Sequence[int]) -> np.ndarray:
+    """Check one length's pool, a list of Python ints, and return it as int64.
+
+    Bools are refused rather than read as ``0`` or ``1``, and floats rather
+    than truncated.
+
+    Args:
+        length (int): The pool's sequence length, for messages.
+        pool (Sequence[int]): The dataset indices with that length.
+
+    Returns:
+        np.ndarray of int64, shape (N,): The indices, in a new array.
+
+    Raises:
+        ValueError: If ``pool`` is a string, is not 1D or is ragged, holds
+            anything but integers that fit in int64 (bools included), or
+            holds a negative index.
+
+    Example:
+        >>> _validate_pool(5, [3, 1, 2]).tolist()
+        [3, 1, 2]
+        >>> _validate_pool(5, [1.5])
+        Traceback (most recent call last):
+        ...
+        ValueError: index pool for length 5 must contain integers, got float64
+    """
+    if isinstance(pool, (str, bytes)):
+        raise ValueError(
+            f"index pool for length {length} must be a list of integers, "
+            f"got {type(pool).__name__}"
+        )
+    try:
+        arr = np.asarray(pool)
+    except ValueError as exc:  # a ragged nested list
+        raise ValueError(
+            f"index pool for length {length} must be a 1D list of integers"
+        ) from exc
+
+    if arr.ndim != 1:
+        raise ValueError(
+            f"index pool for length {length} must be 1D, got {arr.ndim}D"
+        )
+    if arr.size == 0:
+        return np.empty(0, dtype=np.int64)
+
+    # NumPy turns [0, True] into the ints [0, 1], so look for bools in the
+    # list itself. bool cannot be subclassed, so an exact-type scan finds
+    # every one, at C speed.
+    if arr.dtype.kind == "b" or bool in map(type, pool):
+        raise ValueError(
+            f"index pool for length {length} must contain integers, got bool"
+        )
+    # Python ints become a signed integer dtype; floats, strings, None and
+    # ints too large for int64 become something else.
+    if arr.dtype.kind != "i":
+        raise ValueError(
+            f"index pool for length {length} must contain integers, "
+            f"got {arr.dtype}"
+        )
+    if arr.min() < 0:
+        bad = int(arr[arr < 0][0])
+        raise ValueError(
+            f"dataset index {bad} in pool for length {length} must be >= 0"
+        )
+    return arr.astype(np.int64, copy=False)
+
+
+def _prepare_blueprint(
+    templates: Mapping[BinLayout, int],
+    index_pools: Mapping[int, Sequence[int]],
+) -> Tuple[Dict[BinLayout, int], Dict[int, np.ndarray]]:
+    """Validate a blueprint and snapshot it for one epoch.
+
+    Runs every check `stream_packed_bins` documents: counts are positive
+    integers; layouts are non-empty and hold positive integer lengths;
+    pools are non-empty 1D arrays of non-negative integers;
+    each length's demand equals its pool's size; and no dataset index
+    appears twice. The returned copies do not share state with the
+    caller's mappings, so editing those later cannot change an epoch that
+    is in progress.
+
+    Args:
+        templates (Mapping[tuple[int, ...], int]): Bin layout to bin count.
+        index_pools (Mapping[int, Sequence[int]]): Length to the dataset
+            indices with that length.
+
+    Returns:
+        tuple[dict[tuple[int, ...], int], dict[int, np.ndarray]]: The
+        templates as plain ints, equal layouts merged; and each pool as a
+        sorted array.
+
+    Raises:
+        ValueError: For any of the problems listed above.
+
+    Example:
+        >>> templates, pools = _prepare_blueprint({(5, 5): 1}, {5: [3, 1]})
+        >>> templates, pools[5].tolist()
+        ({(5, 5): 1}, [1, 3])
+    """
+    clean_templates: Dict[BinLayout, int] = {}
+    demand: Dict[int, int] = {}
+    for layout, count in templates.items():
+        if isinstance(count, bool) or not isinstance(count, int):
+            raise ValueError(
+                f"template count for {layout} must be an integer, "
+                f"got {type(count).__name__}"
+            )
+        count_int = int(count)
+        # A plan partitions a dataset, so every listed layout fills at
+        # least one bin; a zero count means the plan was built or edited
+        # by hand and has drifted from any dataset.
+        if count_int < 1:
+            raise ValueError(
+                f"template count for {layout} must be >= 1, got {count_int}"
+            )
+        if isinstance(layout, (str, bytes)) or not isinstance(layout, Sequence):
+            raise ValueError(
+                f"template layout must be a sequence of positive integers, "
+                f"got {type(layout).__name__}"
+            )
+        clean_layout: List[int] = []
+        for length in layout:
+            if isinstance(length, bool) or not isinstance(length, int):
+                raise ValueError(
+                    f"template layout {layout} contains non-integer length "
+                    f"{length!r}"
+                )
+            length_int = int(length)
+            if length_int < 1:
+                raise ValueError(
+                    f"template layout {layout} contains length {length_int}, "
+                    f"must be at least 1"
+                )
+            clean_layout.append(length_int)
+        if not clean_layout:
+            raise ValueError(
+                "template layout must contain at least one sequence length"
+            )
+        layout_key = tuple(clean_layout)
+        clean_templates[layout_key] = (
+            clean_templates.get(layout_key, 0) + count_int
+        )
+        for length_int in layout_key:
+            demand[length_int] = demand.get(length_int, 0) + count_int
+
+    sorted_pools: Dict[int, np.ndarray] = {}
+    for length, pool in index_pools.items():
+        if isinstance(length, bool) or not isinstance(length, int):
+            raise ValueError(
+                f"index pool length key must be an integer, got {length!r}"
+            )
+        length_int = int(length)
+        if length_int < 1:
+            raise ValueError(
+                f"index pool length key {length_int} must be at least 1"
+            )
+        arr = _validate_pool(length_int, pool)
+        sorted_pools[length_int] = np.sort(arr) if arr.size else arr
+
+    for length in sorted(demand):
+        needed = demand[length]
+        pool_arr = sorted_pools.get(length)
+        available = 0 if pool_arr is None else int(pool_arr.size)
+        if available < needed:
+            raise ValueError(
+                f"index pool for length {length} ran dry: templates use "
+                f"{needed} {_index_noun(needed)} of that length, the pool has "
+                f"{available}; templates and index pools disagree on how many "
+                f"sequences exist"
+            )
+    for length in sorted(sorted_pools):
+        needed = demand.get(length, 0)
+        available = int(sorted_pools[length].size)
+        # Every listed pool must hold at least one sequence, matching
+        # templates' positive-count rule; omit unused lengths instead.
+        if available == 0:
+            raise ValueError(
+                f"index pool for length {length} is empty; "
+                f"every listed pool must contain at least one index"
+            )
+        if available > needed:
+            leftover = available - needed
+            raise ValueError(
+                f"index pool for length {length} has {leftover} leftover "
+                f"{_index_noun(leftover)}: templates use {needed} "
+                f"{_index_noun(needed)} of that length, the pool has "
+                f"{available}; templates and index pools disagree on how many "
+                f"sequences exist"
+            )
+
+    # Matching counts still let one index fill two slots, so it would be
+    # emitted twice per epoch. Sorting puts any repeat next to its twin.
+    entries = sorted(sorted_pools.items())
+    if entries:
+        flat = np.sort(np.concatenate([arr for _, arr in entries]))
+        repeats = flat[1:][flat[1:] == flat[:-1]]
+        if repeats.size:
+            index = int(repeats[0])
+            # Only on the error path, so a linear scan per pool is fine.
+            lengths = [length for length, arr in entries if index in arr]
+            raise ValueError(
+                f"dataset index {index} appears "
+                f"{int(np.sum(flat == index))} times across the index pools "
+                f"(in the pools for lengths {lengths}); each sequence must "
+                f"appear exactly once"
+            )
+
+    return clean_templates, {length: arr for length, arr in entries}
 
 
 def _check_blueprint(
@@ -96,8 +345,10 @@ def _check_blueprint(
             indices with that length.
 
     Raises:
-        ValueError: If any template count is negative, a length's demand and
-            pool size differ, or a dataset index appears more than once.
+        ValueError: If any template count is not a positive integer, a
+            layout is empty or has a length below 1, a length's demand
+            and pool size differ, a pool is empty or not a 1D sequence of
+            non-negative integers, or a dataset index appears more than once.
 
     Example:
         >>> _check_blueprint({(5, 5): 1, (4,): 2}, {5: [0, 1], 4: [2, 3]})
@@ -106,59 +357,7 @@ def _check_blueprint(
         ...
         ValueError: index pool for length 5 has 1 leftover index: templates use 1 index of that length, the pool has 2; templates and index pools disagree on how many sequences exist
     """
-    demand: dict[int, int] = {}
-    for layout, count in templates.items():
-        if count < 0:
-            raise ValueError(
-                f"template count for {layout} must be >= 0, got {count}"
-            )
-        if count == 0:
-            continue
-        for length in layout:
-            demand[length] = demand.get(length, 0) + count
-
-    for length in sorted(demand):
-        needed = demand[length]
-        available = len(index_pools.get(length, ()))
-        if available < needed:
-            raise ValueError(
-                f"index pool for length {length} ran dry: templates use "
-                f"{needed} {_index_noun(needed)} of that length, the pool has "
-                f"{available}; templates and index pools disagree on how many "
-                f"sequences exist"
-            )
-    for length in sorted(index_pools):
-        needed = demand.get(length, 0)
-        available = len(index_pools[length])
-        if available > needed:
-            leftover = available - needed
-            raise ValueError(
-                f"index pool for length {length} has {leftover} leftover "
-                f"{_index_noun(leftover)}: templates use {needed} "
-                f"{_index_noun(needed)} of that length, the pool has "
-                f"{available}; templates and index pools disagree on how many "
-                f"sequences exist"
-            )
-
-    # Matching counts still let one index fill two slots, so it would be
-    # emitted twice per epoch. Sorting puts any repeat next to its twin.
-    pooled = [np.asarray(pool) for pool in index_pools.values() if len(pool)]
-    if pooled:
-        flat = np.sort(np.concatenate(pooled))
-        repeats = flat[1:][flat[1:] == flat[:-1]]
-        if repeats.size:
-            index = repeats[0]
-            lengths = sorted(
-                length
-                for length, pool in index_pools.items()
-                if len(pool) and np.any(np.asarray(pool) == index)
-            )
-            raise ValueError(
-                f"dataset index {index} appears "
-                f"{int(np.sum(flat == index))} times across the index pools "
-                f"(in the pools for lengths {lengths}); each sequence must "
-                f"appear exactly once"
-            )
+    _prepare_blueprint(templates, index_pools)
 
 
 def _index_noun(count: int) -> str:
@@ -180,17 +379,23 @@ def _index_noun(count: int) -> str:
 def _stream_bins(
     templates: Mapping[BinLayout, int],
     index_pools: Mapping[int, Sequence[int]],
-    seed: int | None,
+    seed: Union[Optional[int], np.random.Generator],
     interleave: bool,
+    *,
+    _already_sorted: bool = False,
 ) -> Iterator[List[int]]:
-    """Yield one epoch's bins for a blueprint `_check_blueprint` accepted.
+    """Yield one epoch's bins for a blueprint `_prepare_blueprint` returned.
 
     Args:
         templates (Mapping[tuple[int, ...], int]): Bin layout to bin count.
         index_pools (Mapping[int, Sequence[int]]): Length to the dataset
-            indices with that length.
-        seed (int | None): Seed for the draw and emission order.
+            indices with that length; each pool's size must match its
+            demand, or a pool runs dry partway through.
+        seed (int | None | np.random.Generator): The epoch's generator, or
+            a seed to build one from with `_make_rng`.
         interleave (bool): Shuffle individual bins instead of layouts.
+        _already_sorted (bool): The pools are already sorted arrays, as
+            `_prepare_blueprint` returns them, so they are not sorted again.
 
     Yields:
         list[int]: Each bin as a list of dataset indices.
@@ -199,7 +404,7 @@ def _stream_bins(
         >>> list(_stream_bins({(5, 5): 1}, {5: [0, 1]}, seed=0, interleave=False))
         [[0, 1]]
     """
-    rng = np.random.default_rng(seed)
+    rng = seed if isinstance(seed, np.random.Generator) else _make_rng(seed)
 
     # One exhaustible, pre-shuffled stream of indices per length. Consuming it
     # with ``next()`` keeps the "already used" bookkeeping implicit inside the
@@ -207,12 +412,18 @@ def _stream_bins(
     # in length order, each from its sorted indices, so the draws depend only
     # on the pools' contents: dict order varies between C++ standard
     # libraries, and a caller may list indices in any order.
-    draw: dict[int, Iterator] = {
-        length: iter(rng.permutation(np.sort(np.asarray(index_pools[length]))))
+    draw: Dict[int, Iterator[Any]] = {
+        length: iter(
+            rng.permutation(
+                index_pools[length]
+                if _already_sorted
+                else np.sort(np.asarray(index_pools[length]))
+            )
+        )
         for length in sorted(index_pools)
     }
 
-    # _check_blueprint matched every pool's size to its demand, so no stream
+    # _prepare_blueprint matched every pool's size to its demand, so no stream
     # can run dry here.
     for layout in _emission_order(templates, rng, interleave):
         yield [int(next(draw[length])) for length in layout]

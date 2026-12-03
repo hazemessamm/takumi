@@ -165,7 +165,7 @@ def test_leftover_pool_indices_raise():
 
 
 def test_negative_template_count_raises():
-    with pytest.raises(ValueError, match="must be >= 0"):
+    with pytest.raises(ValueError, match="must be >= 1"):
         list(stream_packed_bins({(5,): -1}, {5: [0]}, seed=0))
 
 
@@ -187,6 +187,80 @@ def test_bad_blueprint_raises_at_call_not_first_next():
         stream_packed_bins({(5,): 1}, {5: [0, 1]}, seed=0)
     with pytest.raises(ValueError, match="ran dry"):
         stream_packed_bins({(5, 5): 1}, {5: [0]}, seed=0)
+
+
+def test_zero_count_template_raises():
+    # No packing of a dataset lists a layout that fills no bin.
+    with pytest.raises(ValueError, match=r"template count for \(9,\) must be >= 1, got 0"):
+        stream_packed_bins({(5,): 1, (9,): 0}, {5: [0]}, seed=0)
+
+
+def test_empty_index_pool_raises():
+    # Unused empty pools are rejected; a demanded empty pool still reports ran dry.
+    with pytest.raises(ValueError, match="index pool for length 9 is empty"):
+        stream_packed_bins({(5,): 1}, {5: [0], 9: []}, seed=0)
+    with pytest.raises(ValueError, match="index pool for length 9 is empty"):
+        stream_packed_bins({}, {9: []}, seed=0)
+    with pytest.raises(ValueError, match="length 5 ran dry"):
+        stream_packed_bins({(5,): 1}, {5: []}, seed=0)
+
+
+@pytest.mark.parametrize(
+    ("templates", "pools"),
+    [
+        ({(5, 5): 1}, {5: [1.2, 1.8]}),          # floats would truncate to [1, 1]
+        ({(5, 5): 1}, {5: [True, False]}),        # bools
+        ({(5, 5): 1}, {5: [0, True]}),            # a bool among ints
+        ({(5,): 1}, {5: ["0"]}),                  # strings
+        ({(5,): 1}, {5: "0"}),                    # str sequence
+        ({(5,): 1}, {5: [[0, 1]]}),               # 2D pool
+        ({(5, 5): 1}, {5: [[0], [1, 2]]}),        # ragged pool
+        ({(5,): 1}, {5: [None]}),                 # object with None
+        ({(5, 5): 1}, {5: [2**64, 1.5]}),         # object with float
+    ],
+)
+def test_rejects_non_integer_or_non_1d_pools_at_call(templates, pools):
+    with pytest.raises(ValueError):
+        stream_packed_bins(templates, pools, seed=0)
+
+
+def test_rejects_negative_pool_indices():
+    with pytest.raises(ValueError, match="must be >= 0"):
+        stream_packed_bins({(5,): 1}, {5: [-1]}, seed=0)
+
+
+@pytest.mark.parametrize(
+    ("templates", "pools"),
+    [
+        ({(): 2}, {}),
+        ({(0,): 1}, {0: [0]}),
+        ({(-3,): 1}, {-3: [0]}),
+        ({}, {0: []}),
+        ({(5,): 1.5}, {5: [0]}),
+        ({(5,): True}, {5: [0]}),
+    ],
+)
+def test_rejects_invalid_layouts_and_counts(templates, pools):
+    with pytest.raises(ValueError):
+        stream_packed_bins(templates, pools, seed=0)
+
+
+def test_mutating_inputs_after_call_does_not_corrupt_stream():
+    templates = {(5,): 1, (4,): 1}
+    pools = {5: [0], 4: [1]}
+    stream = stream_packed_bins(templates, pools, seed=0)
+
+    templates[(5,)] = 99
+    pools[5].clear()
+
+    assert sorted(i for b in stream for i in b) == [0, 1]
+
+
+def test_invalid_seed_raises_at_call_not_first_next():
+    with pytest.raises(ValueError):
+        stream_packed_bins({(5,): 1}, {5: [0]}, seed=-1)
+    with pytest.raises(TypeError):
+        stream_packed_bins({(5,): 1}, {5: [0]}, seed=True)
 
 
 def test_matches_random_pipeline():
